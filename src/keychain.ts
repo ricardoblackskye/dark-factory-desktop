@@ -22,7 +22,8 @@ export interface KeyringSecretStoreOptions {
   createEntry?: (service: string, account: string) => KeyringEntryLike
 }
 
-const MISSING_ENTRY_PATTERN = /no\s*entry|no matching entry|element not found|not found/i
+const MISSING_ENTRY_PATTERN =
+  /\bno\s*entry\b|no matching entry|element not found|item could not be found|credential not found/i
 
 function extractErrorMessage(error: unknown): string {
   return error instanceof Error ? error.message : String(error)

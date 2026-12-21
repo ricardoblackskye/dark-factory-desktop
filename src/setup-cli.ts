@@ -25,19 +25,27 @@ function promptMaskedToken(): Promise<string> {
       }
       finished = true
       stdin.off('data', onData)
+      stdin.off('end', cancel)
       if (stdin.isTTY && typeof stdin.setRawMode === 'function') {
         stdin.setRawMode(false)
       }
       stdin.pause()
     }
 
+    const cancel = (): void => {
+      if (finished) {
+        return
+      }
+      cleanup()
+      stderr.write('\n')
+      reject(new Error('Setup cancelled.'))
+    }
+
     const onData = (chunk: string | Buffer): void => {
       const text = typeof chunk === 'string' ? chunk : chunk.toString('utf8')
       for (const char of text) {
-        if (char === '\u0003') {
-          cleanup()
-          stderr.write('\n')
-          reject(new Error('Setup cancelled.'))
+        if (char === '\u0003' || char === '\u0004') {
+          cancel()
           return
         }
         if (char === '\r' || char === '\n') {
@@ -61,9 +69,10 @@ function promptMaskedToken(): Promise<string> {
     if (stdin.isTTY && typeof stdin.setRawMode === 'function') {
       stdin.setRawMode(true)
     }
-    stdin.resume()
     stdin.setEncoding('utf8')
     stdin.on('data', onData)
+    stdin.once('end', cancel)
+    stdin.resume()
   })
 }
 

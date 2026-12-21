@@ -141,6 +141,18 @@ describe('createKeyringSecretStore', () => {
     expect(message).not.toContain(token)
   })
 
+  it('re-throws non-entry errors containing "not found" from getSecret', async () => {
+    const fake = createFakeEntry()
+    fake.getPassword.mockImplementation(() => {
+      throw new Error('Secret Service daemon not found')
+    })
+    const store = createKeyringSecretStore({ createEntry: () => fake.entry })
+
+    await expect(store.getSecret()).rejects.toThrow(
+      'Failed to read from OS keychain: Secret Service daemon not found',
+    )
+  })
+
   it.each(['', '   ', '\t\n  '])(
     'rejects empty or whitespace-only token in setSecret without touching keyring',
     async (badToken) => {
@@ -212,7 +224,13 @@ describe('createKeyringSecretStore', () => {
     expect(fake.deletePassword).toHaveBeenCalledTimes(2)
   })
 
-  it.each(['NoEntry', 'No matching entry found', 'Element not found', 'not found'])(
+  it.each([
+    'NoEntry',
+    'No matching entry found',
+    'Element not found',
+    'Item could not be found',
+    'Credential not found',
+  ])(
     'returns false from deleteSecret when keyring throws missing-entry error: %s',
     async (message) => {
       const fake = createFakeEntry()
@@ -224,6 +242,18 @@ describe('createKeyringSecretStore', () => {
       await expect(store.deleteSecret()).resolves.toBe(false)
     },
   )
+
+  it('re-throws non-entry errors containing "not found" from deleteSecret', async () => {
+    const fake = createFakeEntry()
+    fake.deletePassword.mockImplementation(() => {
+      throw new Error('Secret Service daemon not found')
+    })
+    const store = createKeyringSecretStore({ createEntry: () => fake.entry })
+
+    await expect(store.deleteSecret()).rejects.toThrow(
+      'Failed to delete from OS keychain: Secret Service daemon not found',
+    )
+  })
 
   it('re-throws unexpected keyring errors from deleteSecret with secrets redacted', async () => {
     const token = makeSyntheticToken('LeakInDeleteError0123456789')
