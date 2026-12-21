@@ -34,6 +34,9 @@ jobs:
           if [ -n "${GITHUB_HEAD_REF}" ]; then
             git fetch origin "+refs/pull/${{ github.event.pull_request.number }}/merge:refs/remotes/pull/merge"
             git checkout --detach refs/remotes/pull/merge
+          else
+            # push event: a clone without --branch lands on main; check out the pushed commit.
+            git checkout --detach "${GITHUB_SHA}"
           fi
 
       # Grype and Trivy bootstrap databases inside MegaLinter's Docker container.
