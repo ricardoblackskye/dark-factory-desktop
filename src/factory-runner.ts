@@ -1,5 +1,21 @@
-import { existsSync, readFileSync, statSync, type Stats } from 'node:fs'
+import { spawn } from 'node:child_process'
+import {
+  chmodSync,
+  createWriteStream,
+  existsSync,
+  mkdirSync,
+  mkdtempSync,
+  readFileSync,
+  rmSync,
+  statSync,
+  writeFileSync,
+  type Stats,
+  type WriteStream,
+} from 'node:fs'
+import os from 'node:os'
 import path from 'node:path'
+import type { AppConfig } from './config.js'
+import { redactSecrets } from './logger.js'
 
 const REPO_PATTERN = /^[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+$/
 const JS_SCRIPT_EXTENSION_PATTERN = /\.(?:js|cjs|mjs)$/i
@@ -263,4 +279,236 @@ export function buildRunLogPath(
   const normalizedIssue = validateIssueNumber(issue)
   const [owner, repoName] = normalizedRepo.split('/')
   return path.join(logsDir, owner, repoName, `${normalizedIssue}-${formatLogTimestamp(now)}.log`)
+}
+
+export interface FactoryRunCompletedResult {
+  status: 'completed'
+  ok: boolean
+  exitCode: number | null
+  signal: NodeJS.Signals | null
+  logPath: string
+  durationMs: number
+  repo: string
+  issue: number
+  mode: FactoryRunMode
+}
+
+export interface FactoryRunBusyResult {
+  status: 'busy'
+  repo: string
+  issue: number
+  activeRunStartedAt: string
+}
+
+export type FactoryRunResult = FactoryRunCompletedResult | FactoryRunBusyResult
+
+export type FactoryRunnerConfig = Pick<
+  AppConfig,
+  'agentEvePath' | 'factoryCommand' | 'workspaceRoot' | 'allowRemoteStore'
+>
+
+export interface FactoryRunnerOptions {
+  config: FactoryRunnerConfig
+  logsDir?: string
+  tempRootDir?: string
+  spawnImpl?: typeof spawn
+  now?: () => Date
+  secrets?: Iterable<string>
+}
+
+export interface FactoryRunner {
+  run(request: FactoryRunRequest): Promise<FactoryRunResult>
+  isRunning(repo: string, issue: number): boolean
+}
+
+function buildRunKey(repo: string, issue: number): string {
+  return `${repo.trim().toLowerCase()}#${issue}`
+}
+
+function closeWriteStream(stream: WriteStream): Promise<void> {
+  if (stream.writableFinished || stream.destroyed) {
+    return Promise.resolve()
+  }
+
+  return new Promise<void>((resolve) => {
+    const done = (): void => {
+      stream.off('finish', done)
+      stream.off('close', done)
+      stream.off('error', done)
+      resolve()
+    }
+    stream.once('finish', done)
+    stream.once('close', done)
+    stream.once('error', done)
+    stream.end()
+  })
+}
+
+export function createFactoryRunner(options: FactoryRunnerOptions): FactoryRunner {
+  const logsDir = options.logsDir ?? path.join(process.cwd(), 'logs')
+  const tempRootDir = options.tempRootDir ?? os.tmpdir()
+  const spawnImpl = options.spawnImpl ?? spawn
+  const now = options.now ?? (() => new Date())
+  const activeRuns = new Map<string, string>()
+
+  return {
+    isRunning(repo: string, issue: number): boolean {
+      return activeRuns.has(buildRunKey(repo, issue))
+    },
+
+    async run(request: FactoryRunRequest): Promise<FactoryRunResult> {
+      const mergedRequest: FactoryRunRequest = {
+        ...request,
+        workspaceRoot: request.workspaceRoot ?? options.config.workspaceRoot,
+        allowRemoteStore: request.allowRemoteStore ?? options.config.allowRemoteStore ?? false,
+      }
+
+      const normalized = validateRunRequest(mergedRequest)
+      const agentEvePath = options.config.agentEvePath.trim()
+      validateAgentEvePath(agentEvePath, options.config.factoryCommand)
+      const resolved = resolveSpawnCommand(options.config.factoryCommand)
+
+      const key = buildRunKey(normalized.repo, normalized.issue)
+      const activeRunStartedAt = activeRuns.get(key)
+      if (activeRunStartedAt !== undefined) {
+        return {
+          status: 'busy',
+          repo: normalized.repo,
+          issue: normalized.issue,
+          activeRunStartedAt,
+        }
+      }
+
+      const startedAt = now()
+      activeRuns.set(key, startedAt.toISOString())
+
+      let answerTempDir: string | undefined
+      let answerFilePath: string | undefined
+      let logStream: WriteStream | undefined
+
+      try {
+        if (normalized.mode === 'resume' && normalized.replyBody !== undefined) {
+          answerTempDir = mkdtempSync(path.join(tempRootDir, 'dfd-answer-'))
+          if (process.platform !== 'win32') {
+            chmodSync(answerTempDir, 0o700)
+          }
+          answerFilePath = path.join(answerTempDir, 'answer.txt')
+          writeFileSync(answerFilePath, normalized.replyBody, {
+            encoding: 'utf8',
+            mode: 0o600,
+          })
+          if (process.platform !== 'win32') {
+            chmodSync(answerFilePath, 0o600)
+          }
+        }
+
+        const spawnArgs = buildFactoryArgs(
+          [resolved.command, ...resolved.prefixArgs],
+          normalized,
+          answerFilePath,
+        )
+
+        const logPath = buildRunLogPath(logsDir, normalized.repo, normalized.issue, startedAt)
+        mkdirSync(path.dirname(logPath), { recursive: true })
+        logStream = createWriteStream(logPath, { encoding: 'utf8', flags: 'w' })
+
+        const headerLines = [
+          '=== Dark Factory Run Start ===',
+          `startedAt: ${startedAt.toISOString()}`,
+          `repo: ${normalized.repo}`,
+          `issue: ${normalized.issue}`,
+          `mode: ${normalized.mode}`,
+          `cwd: ${agentEvePath}`,
+          `command: ${resolved.command}`,
+          `args: ${JSON.stringify(spawnArgs)}`,
+          '==============================',
+          '',
+        ]
+        logStream.write(redactSecrets(headerLines.join('\n'), options.secrets))
+
+        const { exitCode, signal } = await new Promise<{
+          exitCode: number | null
+          signal: NodeJS.Signals | null
+        }>((resolve, reject) => {
+          let settled = false
+          const child = spawnImpl(resolved.command, spawnArgs, {
+            cwd: agentEvePath,
+            stdio: ['ignore', 'pipe', 'pipe'],
+            shell: false,
+          })
+
+          const writeChunk = (chunk: Buffer | string): void => {
+            const text = typeof chunk === 'string' ? chunk : chunk.toString('utf8')
+            logStream?.write(redactSecrets(text, options.secrets))
+          }
+
+          child.stdout?.on('data', writeChunk)
+          child.stderr?.on('data', writeChunk)
+
+          child.once('error', (error: Error) => {
+            if (settled) {
+              return
+            }
+            settled = true
+            const redactedMessage = redactSecrets(error.message, options.secrets)
+            reject(
+              new FactoryRunnerError(
+                `Failed to spawn factory runner for ${normalized.repo}#${normalized.issue}: ${redactedMessage}`,
+              ),
+            )
+          })
+
+          child.once('close', (code: number | null, closeSignal: NodeJS.Signals | null) => {
+            if (settled) {
+              return
+            }
+            settled = true
+            resolve({ exitCode: code, signal: closeSignal })
+          })
+        })
+
+        const finishedAt = now()
+        const durationMs = Math.max(0, finishedAt.getTime() - startedAt.getTime())
+
+        const footerLines = [
+          '',
+          '=== Dark Factory Run End ===',
+          `finishedAt: ${finishedAt.toISOString()}`,
+          `durationMs: ${durationMs}`,
+          `exitCode: ${exitCode === null ? 'null' : String(exitCode)}`,
+          `signal: ${signal ?? 'null'}`,
+          '============================',
+          '',
+        ]
+        logStream.write(redactSecrets(footerLines.join('\n'), options.secrets))
+        await closeWriteStream(logStream)
+        logStream = undefined
+
+        return {
+          status: 'completed',
+          ok: exitCode === 0 && signal === null,
+          exitCode,
+          signal,
+          logPath,
+          durationMs,
+          repo: normalized.repo,
+          issue: normalized.issue,
+          mode: normalized.mode,
+        }
+      } finally {
+        if (logStream !== undefined) {
+          await closeWriteStream(logStream)
+        }
+        if (answerTempDir !== undefined) {
+          rmSync(answerTempDir, {
+            recursive: true,
+            force: true,
+            maxRetries: 5,
+            retryDelay: 50,
+          })
+        }
+        activeRuns.delete(key)
+      }
+    },
+  }
 }

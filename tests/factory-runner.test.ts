@@ -1,10 +1,22 @@
-import { mkdtempSync, rmSync, writeFileSync } from 'node:fs'
+import { EventEmitter } from 'node:events'
+import type { ChildProcess, spawn as nodeSpawn } from 'node:child_process'
+import {
+  existsSync,
+  mkdirSync,
+  mkdtempSync,
+  readdirSync,
+  readFileSync,
+  rmSync,
+  writeFileSync,
+} from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
-import { describe, expect, it } from 'vitest'
+import { PassThrough } from 'node:stream'
+import { describe, expect, it, vi } from 'vitest'
 import {
   buildFactoryArgs,
   buildRunLogPath,
+  createFactoryRunner,
   FactoryRunnerError,
   formatLogTimestamp,
   resolveSpawnCommand,
@@ -522,5 +534,640 @@ describe('formatLogTimestamp and buildRunLogPath', () => {
     expect(() => buildRunLogPath('/var/logs', 'owner/..', 1)).toThrow(FactoryRunnerError)
     expect(() => buildRunLogPath('/var/logs', 'acme/widget', 0)).toThrow(FactoryRunnerError)
     expect(() => buildRunLogPath('/var/logs', 'acme/widget', -5)).toThrow(FactoryRunnerError)
+  })
+})
+
+interface FakeRunnerSpec {
+  reportPath?: string
+  countPath?: string
+  exitCode?: number
+  delayMs?: number
+  stdoutLines?: string[]
+  stderrLines?: string[]
+}
+
+interface FakeRunnerReport {
+  args: string[]
+  cwd: string
+  answerFilePath?: string
+  answerContent?: string
+  answerMode?: number
+}
+
+function writeFakeRunnerScript(dir: string, spec: FakeRunnerSpec = {}): string {
+  const scriptPath = path.join(dir, 'fake-runner.mjs')
+  const script = `
+import { appendFileSync, readFileSync, statSync, writeFileSync } from 'node:fs'
+
+const spec = ${JSON.stringify(spec)}
+const args = process.argv.slice(2)
+const report = {
+  args,
+  cwd: process.cwd(),
+}
+
+const answerFlagIndex = args.indexOf('--answer-file')
+if (answerFlagIndex !== -1 && args[answerFlagIndex + 1]) {
+  const answerPath = args[answerFlagIndex + 1]
+  report.answerFilePath = answerPath
+  report.answerContent = readFileSync(answerPath, 'utf8')
+  if (process.platform !== 'win32') {
+    report.answerMode = statSync(answerPath).mode & 0o777
+  }
+}
+
+if (spec.countPath) {
+  appendFileSync(spec.countPath, 'run\\n', 'utf8')
+}
+
+for (const line of spec.stdoutLines ?? []) {
+  process.stdout.write(line + '\\n')
+}
+for (const line of spec.stderrLines ?? []) {
+  process.stderr.write(line + '\\n')
+}
+
+const finish = () => {
+  if (spec.reportPath) {
+    writeFileSync(spec.reportPath, JSON.stringify(report), 'utf8')
+  }
+  process.exit(spec.exitCode ?? 0)
+}
+
+if (spec.delayMs && spec.delayMs > 0) {
+  setTimeout(finish, spec.delayMs)
+} else {
+  finish()
+}
+`
+  writeFileSync(scriptPath, script, 'utf8')
+  return scriptPath
+}
+
+async function withAsyncTempDir(
+  prefix: string,
+  fn: (tempDir: string) => Promise<void>,
+): Promise<void> {
+  const tempDir = mkdtempSync(path.join(os.tmpdir(), prefix))
+  try {
+    await fn(tempDir)
+  } finally {
+    rmSync(tempDir, { recursive: true, force: true })
+  }
+}
+
+describe('createFactoryRunner', () => {
+  it('runs start mode with exact args, cwd, streamed stdout/stderr, and log footer', async () => {
+    await withAsyncTempDir('dfd-runner-start-', async (tempDir) => {
+      const agentEveDir = path.join(tempDir, 'agent-eve')
+      const logsDir = path.join(tempDir, 'logs')
+      const answerTempRoot = path.join(tempDir, 'tmp')
+      const reportPath = path.join(tempDir, 'report.json')
+      mkdirSync(agentEveDir, { recursive: true })
+      mkdirSync(answerTempRoot, { recursive: true })
+
+      const fakeRunnerPath = writeFakeRunnerScript(tempDir, {
+        reportPath,
+        stdoutLines: ['factory stdout line 1', 'factory stdout line 2'],
+        stderrLines: ['factory stderr warning'],
+        exitCode: 0,
+      })
+
+      const fixedDate = new Date('2026-12-21T21:45:00.000Z')
+      const runner = createFactoryRunner({
+        config: {
+          agentEvePath: agentEveDir,
+          factoryCommand: [process.execPath, fakeRunnerPath],
+        },
+        logsDir,
+        tempRootDir: answerTempRoot,
+        now: () => fixedDate,
+      })
+
+      const result = await runner.run({
+        repo: 'acme/widget',
+        issue: 42,
+        mode: 'start',
+      })
+
+      expect(result.status).toBe('completed')
+      if (result.status !== 'completed') {
+        throw new Error('Expected completed result')
+      }
+
+      expect(result.ok).toBe(true)
+      expect(result.exitCode).toBe(0)
+      expect(result.signal).toBeNull()
+      expect(result.repo).toBe('acme/widget')
+      expect(result.issue).toBe(42)
+      expect(result.mode).toBe('start')
+      expect(result.durationMs).toBeGreaterThanOrEqual(0)
+      expect(result.logPath).toBe(
+        path.join(logsDir, 'acme', 'widget', '42-2026-12-21T21-45-00-000Z.log'),
+      )
+
+      const report = JSON.parse(readFileSync(reportPath, 'utf8')) as FakeRunnerReport
+      expect(report.args).toEqual(['--repo', 'acme/widget', '--issue', '42'])
+      expect(path.resolve(report.cwd)).toBe(path.resolve(agentEveDir))
+
+      const logContent = readFileSync(result.logPath, 'utf8')
+      expect(logContent).toContain('factory stdout line 1')
+      expect(logContent).toContain('factory stdout line 2')
+      expect(logContent).toContain('factory stderr warning')
+      expect(logContent).toContain('exitCode')
+      expect(logContent).toContain('0')
+    })
+  })
+
+  it('forwards optional config flags and lets per-request overrides take precedence', async () => {
+    await withAsyncTempDir('dfd-runner-flags-', async (tempDir) => {
+      const agentEveDir = path.join(tempDir, 'agent-eve')
+      const logsDir = path.join(tempDir, 'logs')
+      const reportPath = path.join(tempDir, 'report.json')
+      mkdirSync(agentEveDir, { recursive: true })
+
+      const fakeRunnerPath = writeFakeRunnerScript(tempDir, {
+        reportPath,
+        exitCode: 0,
+      })
+
+      const runner = createFactoryRunner({
+        config: {
+          agentEvePath: agentEveDir,
+          factoryCommand: [process.execPath, fakeRunnerPath],
+          workspaceRoot: '/config/workspace',
+          allowRemoteStore: true,
+        },
+        logsDir,
+      })
+
+      const defaultResult = await runner.run({
+        repo: 'acme/widget',
+        issue: 10,
+        mode: 'start',
+      })
+      expect(defaultResult.status).toBe('completed')
+
+      const defaultReport = JSON.parse(readFileSync(reportPath, 'utf8')) as FakeRunnerReport
+      expect(defaultReport.args).toEqual([
+        '--repo',
+        'acme/widget',
+        '--issue',
+        '10',
+        '--workspace-root',
+        '/config/workspace',
+        '--allow-remote-store',
+      ])
+
+      const overrideResult = await runner.run({
+        repo: 'acme/widget',
+        issue: 11,
+        mode: 'start',
+        workspaceRoot: '/override/workspace',
+        allowRemoteStore: false,
+      })
+      expect(overrideResult.status).toBe('completed')
+
+      const overrideReport = JSON.parse(readFileSync(reportPath, 'utf8')) as FakeRunnerReport
+      expect(overrideReport.args).toEqual([
+        '--repo',
+        'acme/widget',
+        '--issue',
+        '11',
+        '--workspace-root',
+        '/override/workspace',
+      ])
+    })
+  })
+
+  it.each([1, 42])('propagates non-zero exit code %i and records it in the log', async (code) => {
+    await withAsyncTempDir(`dfd-runner-exit-${code}-`, async (tempDir) => {
+      const agentEveDir = path.join(tempDir, 'agent-eve')
+      const logsDir = path.join(tempDir, 'logs')
+      mkdirSync(agentEveDir, { recursive: true })
+
+      const fakeRunnerPath = writeFakeRunnerScript(tempDir, {
+        stderrLines: [`failing with code ${code}`],
+        exitCode: code,
+      })
+
+      const runner = createFactoryRunner({
+        config: {
+          agentEvePath: agentEveDir,
+          factoryCommand: [process.execPath, fakeRunnerPath],
+        },
+        logsDir,
+      })
+
+      const result = await runner.run({
+        repo: 'acme/widget',
+        issue: 7,
+        mode: 'start',
+      })
+
+      expect(result.status).toBe('completed')
+      if (result.status !== 'completed') {
+        throw new Error('Expected completed result')
+      }
+
+      expect(result.ok).toBe(false)
+      expect(result.exitCode).toBe(code)
+      expect(result.signal).toBeNull()
+
+      const logContent = readFileSync(result.logPath, 'utf8')
+      expect(logContent).toContain(`failing with code ${code}`)
+      expect(logContent).toContain(`exitCode: ${code}`)
+    })
+  })
+
+  it('redacts synthetic canary tokens and custom secrets from stdout and stderr in run logs', async () => {
+    await withAsyncTempDir('dfd-runner-redact-', async (tempDir) => {
+      const agentEveDir = path.join(tempDir, 'agent-eve')
+      const logsDir = path.join(tempDir, 'logs')
+      mkdirSync(agentEveDir, { recursive: true })
+
+      const canaryToken = ['ghp', 'FactoryLogCanaryToken012345678'].join('_')
+      const customSecret = ['custom', 'secret', 'value', '987654'].join('-')
+
+      const fakeRunnerPath = writeFakeRunnerScript(tempDir, {
+        stdoutLines: [`stdout leaked ${canaryToken} and ${customSecret}`],
+        stderrLines: [`stderr leaked ${canaryToken} and ${customSecret}`],
+        exitCode: 0,
+      })
+
+      const runner = createFactoryRunner({
+        config: {
+          agentEvePath: agentEveDir,
+          factoryCommand: [process.execPath, fakeRunnerPath],
+        },
+        logsDir,
+        secrets: [customSecret],
+      })
+
+      const result = await runner.run({
+        repo: 'acme/widget',
+        issue: 99,
+        mode: 'start',
+      })
+
+      expect(result.status).toBe('completed')
+      if (result.status !== 'completed') {
+        throw new Error('Expected completed result')
+      }
+
+      const logContent = readFileSync(result.logPath, 'utf8')
+      expect(logContent).toContain('[REDACTED]')
+      expect(logContent).not.toContain(canaryToken)
+      expect(logContent).not.toContain(customSecret)
+    })
+  })
+
+  it('writes 0600 answer file for resume runs, hides replyBody from argv/logs, and deletes it on exit 0', async () => {
+    await withAsyncTempDir('dfd-runner-resume-ok-', async (tempDir) => {
+      const agentEveDir = path.join(tempDir, 'agent-eve')
+      const logsDir = path.join(tempDir, 'logs')
+      const tempRootDir = path.join(tempDir, 'answer-tmp')
+      const reportPath = path.join(tempDir, 'report.json')
+      mkdirSync(agentEveDir, { recursive: true })
+      mkdirSync(tempRootDir, { recursive: true })
+
+      const fakeRunnerPath = writeFakeRunnerScript(tempDir, {
+        reportPath,
+        stdoutLines: ['resumed successfully'],
+        exitCode: 0,
+      })
+
+      const replyBody = 'Approve deployment.\nUse the blue/green strategy.\nSECRET_REPLY_MARKER_42'
+
+      const runner = createFactoryRunner({
+        config: {
+          agentEvePath: agentEveDir,
+          factoryCommand: [process.execPath, fakeRunnerPath],
+        },
+        logsDir,
+        tempRootDir,
+      })
+
+      const result = await runner.run({
+        repo: 'acme/widget',
+        issue: 15,
+        mode: 'resume',
+        replyBody,
+      })
+
+      expect(result.status).toBe('completed')
+      if (result.status !== 'completed') {
+        throw new Error('Expected completed result')
+      }
+
+      expect(result.ok).toBe(true)
+      expect(result.mode).toBe('resume')
+
+      const report = JSON.parse(readFileSync(reportPath, 'utf8')) as FakeRunnerReport
+      expect(report.args).toContain('--resume')
+      expect(report.args).toContain('--answer-file')
+      expect(report.args.join(' ')).not.toContain(replyBody)
+      expect(report.args.join(' ')).not.toContain('SECRET_REPLY_MARKER_42')
+      expect(report.answerContent).toBe(replyBody)
+      expect(report.answerFilePath).toBeDefined()
+
+      if (process.platform !== 'win32') {
+        expect(report.answerMode).toBe(0o600)
+      }
+
+      expect(existsSync(report.answerFilePath!)).toBe(false)
+      expect(existsSync(path.dirname(report.answerFilePath!))).toBe(false)
+      expect(readdirSync(tempRootDir)).toEqual([])
+
+      const logContent = readFileSync(result.logPath, 'utf8')
+      expect(logContent).not.toContain(replyBody)
+      expect(logContent).not.toContain('SECRET_REPLY_MARKER_42')
+    })
+  })
+
+  it('cleans up answer file and temp dir when resume run exits non-zero', async () => {
+    await withAsyncTempDir('dfd-runner-resume-fail-', async (tempDir) => {
+      const agentEveDir = path.join(tempDir, 'agent-eve')
+      const logsDir = path.join(tempDir, 'logs')
+      const tempRootDir = path.join(tempDir, 'answer-tmp')
+      const reportPath = path.join(tempDir, 'report.json')
+      mkdirSync(agentEveDir, { recursive: true })
+      mkdirSync(tempRootDir, { recursive: true })
+
+      const fakeRunnerPath = writeFakeRunnerScript(tempDir, {
+        reportPath,
+        exitCode: 1,
+      })
+
+      const runner = createFactoryRunner({
+        config: {
+          agentEvePath: agentEveDir,
+          factoryCommand: [process.execPath, fakeRunnerPath],
+        },
+        logsDir,
+        tempRootDir,
+      })
+
+      const result = await runner.run({
+        repo: 'acme/widget',
+        issue: 16,
+        mode: 'resume',
+        replyBody: 'retry with different approach',
+      })
+
+      expect(result.status).toBe('completed')
+      if (result.status !== 'completed') {
+        throw new Error('Expected completed result')
+      }
+
+      expect(result.ok).toBe(false)
+      expect(result.exitCode).toBe(1)
+
+      const report = JSON.parse(readFileSync(reportPath, 'utf8')) as FakeRunnerReport
+      expect(report.answerFilePath).toBeDefined()
+      expect(existsSync(report.answerFilePath!)).toBe(false)
+      expect(existsSync(path.dirname(report.answerFilePath!))).toBe(false)
+      expect(readdirSync(tempRootDir)).toEqual([])
+    })
+  })
+
+  it('cleans up answer file, releases lock, and redacts spawn errors on spawn failure', async () => {
+    await withAsyncTempDir('dfd-runner-spawn-error-', async (tempDir) => {
+      const agentEveDir = path.join(tempDir, 'agent-eve')
+      const logsDir = path.join(tempDir, 'logs')
+      const tempRootDir = path.join(tempDir, 'answer-tmp')
+      mkdirSync(agentEveDir, { recursive: true })
+      mkdirSync(tempRootDir, { recursive: true })
+
+      const canaryToken = ['ghp', 'SpawnErrorCanaryToken987654321'].join('_')
+      let capturedAnswerPath: string | undefined
+
+      const failingSpawn = vi.fn((_command: string, args: readonly string[]) => {
+        const answerIdx = args.indexOf('--answer-file')
+        capturedAnswerPath = answerIdx !== -1 ? args[answerIdx + 1] : undefined
+
+        const child = new EventEmitter() as ChildProcess
+        child.stdout = new PassThrough()
+        child.stderr = new PassThrough()
+        queueMicrotask(() => {
+          child.emit('error', new Error(`spawn failed with ${canaryToken}`))
+        })
+        return child
+      }) as unknown as typeof nodeSpawn
+
+      const runner = createFactoryRunner({
+        config: {
+          agentEvePath: agentEveDir,
+          factoryCommand: [process.execPath, 'runner.mjs'],
+        },
+        logsDir,
+        tempRootDir,
+        spawnImpl: failingSpawn,
+      })
+
+      let caughtError: unknown
+      try {
+        await runner.run({
+          repo: 'acme/widget',
+          issue: 20,
+          mode: 'resume',
+          replyBody: 'sensitive reply',
+        })
+      } catch (error) {
+        caughtError = error
+      }
+
+      expect(caughtError).toBeInstanceOf(FactoryRunnerError)
+      expect((caughtError as Error).message).toContain('[REDACTED]')
+      expect((caughtError as Error).message).not.toContain(canaryToken)
+      expect(capturedAnswerPath).toBeDefined()
+      expect(existsSync(capturedAnswerPath!)).toBe(false)
+      expect(existsSync(path.dirname(capturedAnswerPath!))).toBe(false)
+      expect(readdirSync(tempRootDir)).toEqual([])
+      expect(runner.isRunning('acme/widget', 20)).toBe(false)
+    })
+  })
+
+  it('guards per repo#issue concurrency case-insensitively while allowing different issues in parallel', async () => {
+    await withAsyncTempDir('dfd-runner-concurrency-', async (tempDir) => {
+      const agentEveDir = path.join(tempDir, 'agent-eve')
+      const logsDir = path.join(tempDir, 'logs')
+      const countPath = path.join(tempDir, 'spawn-count.log')
+      mkdirSync(agentEveDir, { recursive: true })
+
+      const fakeRunnerPath = writeFakeRunnerScript(tempDir, {
+        countPath,
+        delayMs: 250,
+        exitCode: 0,
+      })
+
+      const runner = createFactoryRunner({
+        config: {
+          agentEvePath: agentEveDir,
+          factoryCommand: [process.execPath, fakeRunnerPath],
+        },
+        logsDir,
+      })
+
+      const run1Promise = runner.run({
+        repo: 'acme/widget',
+        issue: 5,
+        mode: 'start',
+      })
+
+      expect(runner.isRunning('acme/widget', 5)).toBe(true)
+      expect(runner.isRunning('ACME/Widget', 5)).toBe(true)
+
+      const busyResult = await runner.run({
+        repo: 'Acme/Widget',
+        issue: 5,
+        mode: 'start',
+      })
+      expect(busyResult.status).toBe('busy')
+      if (busyResult.status !== 'busy') {
+        throw new Error('Expected busy result')
+      }
+      expect(busyResult.repo).toBe('Acme/Widget')
+      expect(busyResult.issue).toBe(5)
+      expect(busyResult.activeRunStartedAt).toMatch(/^\d{4}-\d{2}-\d{2}T/)
+
+      const parallelResult = await runner.run({
+        repo: 'acme/widget',
+        issue: 6,
+        mode: 'start',
+      })
+      expect(parallelResult.status).toBe('completed')
+      if (parallelResult.status === 'completed') {
+        expect(parallelResult.ok).toBe(true)
+      }
+
+      const run1Result = await run1Promise
+      expect(run1Result.status).toBe('completed')
+      expect(runner.isRunning('acme/widget', 5)).toBe(false)
+
+      // Only 2 processes should have spawned so far (issue 5 + issue 6, NOT the busy call)
+      const countLinesBeforeRerun = readFileSync(countPath, 'utf8').trim().split('\n')
+      expect(countLinesBeforeRerun).toHaveLength(2)
+
+      // Subsequent run on the same repo#issue succeeds after lock is released
+      const run3Result = await runner.run({
+        repo: 'acme/widget',
+        issue: 5,
+        mode: 'start',
+      })
+      expect(run3Result.status).toBe('completed')
+      if (run3Result.status === 'completed') {
+        expect(run3Result.ok).toBe(true)
+      }
+    })
+  })
+
+  it('does not duplicate prefix args for default npm run df:local-run -- and passes shell: false', async () => {
+    await withAsyncTempDir('dfd-runner-npm-contract-', async (tempDir) => {
+      const agentEveDir = path.join(tempDir, 'agent-eve')
+      const logsDir = path.join(tempDir, 'logs')
+      mkdirSync(agentEveDir, { recursive: true })
+      writeFileSync(
+        path.join(agentEveDir, 'package.json'),
+        JSON.stringify({ name: 'agent-eve', scripts: { 'df:local-run': 'tsx src/index.ts' } }),
+        'utf8',
+      )
+
+      let capturedCommand = ''
+      let capturedArgs: readonly string[] = []
+      let capturedOptions: Record<string, unknown> = {}
+
+      const mockSpawn = vi.fn(
+        (command: string, args: readonly string[], options: Record<string, unknown>) => {
+          capturedCommand = command
+          capturedArgs = args
+          capturedOptions = options
+
+          const child = new EventEmitter() as ChildProcess
+          const stdout = new PassThrough()
+          const stderr = new PassThrough()
+          child.stdout = stdout
+          child.stderr = stderr
+          queueMicrotask(() => {
+            stdout.end('ok\n')
+            stderr.end()
+            child.emit('close', 0, null)
+          })
+          return child
+        },
+      ) as unknown as typeof nodeSpawn
+
+      const runner = createFactoryRunner({
+        config: {
+          agentEvePath: agentEveDir,
+          factoryCommand: ['npm', 'run', 'df:local-run', '--'],
+        },
+        logsDir,
+        spawnImpl: mockSpawn,
+      })
+
+      const result = await runner.run({
+        repo: 'acme/widget',
+        issue: 3,
+        mode: 'start',
+      })
+
+      expect(result.status).toBe('completed')
+      expect(mockSpawn).toHaveBeenCalledTimes(1)
+      expect(capturedCommand.length).toBeGreaterThan(0)
+      expect(capturedOptions).toEqual({
+        cwd: agentEveDir,
+        stdio: ['ignore', 'pipe', 'pipe'],
+        shell: false,
+      })
+
+      // Ensure 'run', 'df:local-run', '--' appear exactly once, not duplicated
+      expect(capturedArgs.filter((arg) => arg === 'df:local-run')).toHaveLength(1)
+      expect(capturedArgs.slice(-7)).toEqual([
+        'run',
+        'df:local-run',
+        '--',
+        '--repo',
+        'acme/widget',
+        '--issue',
+        '3',
+      ])
+    })
+  })
+
+  it('throws FactoryRunnerError before spawning or creating log/answer files when agentEvePath is invalid', async () => {
+    await withAsyncTempDir('dfd-runner-invalid-path-', async (tempDir) => {
+      const missingAgentEveDir = path.join(tempDir, 'missing-agent-eve')
+      const logsDir = path.join(tempDir, 'logs')
+      const tempRootDir = path.join(tempDir, 'answer-tmp')
+      mkdirSync(logsDir, { recursive: true })
+      mkdirSync(tempRootDir, { recursive: true })
+
+      const mockSpawn = vi.fn() as unknown as typeof nodeSpawn
+
+      const runner = createFactoryRunner({
+        config: {
+          agentEvePath: missingAgentEveDir,
+          factoryCommand: ['npm', 'run', 'df:local-run', '--'],
+        },
+        logsDir,
+        tempRootDir,
+        spawnImpl: mockSpawn,
+      })
+
+      await expect(
+        runner.run({
+          repo: 'acme/widget',
+          issue: 8,
+          mode: 'resume',
+          replyBody: 'should never be written',
+        }),
+      ).rejects.toThrow(FactoryRunnerError)
+
+      expect(mockSpawn).not.toHaveBeenCalled()
+      expect(readdirSync(logsDir)).toEqual([])
+      expect(readdirSync(tempRootDir)).toEqual([])
+      expect(runner.isRunning('acme/widget', 8)).toBe(false)
+    })
   })
 })
