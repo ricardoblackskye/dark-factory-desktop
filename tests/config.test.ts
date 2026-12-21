@@ -150,6 +150,32 @@ describe('validateConfig', () => {
     })
   })
 
+  it('omits optional workspaceRoot and allowRemoteStore on 5-field config', () => {
+    const cfg = validateConfig(makeValidRawConfig())
+    expect('workspaceRoot' in cfg).toBe(false)
+    expect('allowRemoteStore' in cfg).toBe(false)
+  })
+
+  it('validates and trims optional workspaceRoot and accepts boolean allowRemoteStore', () => {
+    const withTrue = validateConfig(
+      makeValidRawConfig({
+        workspaceRoot: '  /tmp/workspaces  ',
+        allowRemoteStore: true,
+      }),
+    )
+    expect(withTrue.workspaceRoot).toBe('/tmp/workspaces')
+    expect(withTrue.allowRemoteStore).toBe(true)
+
+    const withFalse = validateConfig(
+      makeValidRawConfig({
+        workspaceRoot: '/var/workspaces',
+        allowRemoteStore: false,
+      }),
+    )
+    expect(withFalse.workspaceRoot).toBe('/var/workspaces')
+    expect(withFalse.allowRemoteStore).toBe(false)
+  })
+
   it('accepts MAX_POLL_INTERVAL_SECONDS boundary', () => {
     const result = validateConfig(
       makeValidRawConfig({ pollIntervalSeconds: MAX_POLL_INTERVAL_SECONDS }),
@@ -290,13 +316,33 @@ describe('validateConfig', () => {
     })
   })
 
+  describe('workspaceRoot validation', () => {
+    it.each(['', '   ', 123, null])('rejects invalid workspaceRoot: %s', (badWorkspaceRoot) => {
+      const error = catchConfigError(() =>
+        validateConfig(makeValidRawConfig({ workspaceRoot: badWorkspaceRoot })),
+      )
+      expect(error.issues).toEqual([
+        'Field "workspaceRoot" must be a non-empty string when provided.',
+      ])
+    })
+  })
+
+  describe('allowRemoteStore validation', () => {
+    it.each(['true', 1, null])('rejects invalid allowRemoteStore: %s', (badAllowRemoteStore) => {
+      const error = catchConfigError(() =>
+        validateConfig(makeValidRawConfig({ allowRemoteStore: badAllowRemoteStore })),
+      )
+      expect(error.issues).toEqual(['Field "allowRemoteStore" must be a boolean when provided.'])
+    })
+  })
+
   describe('unknown and plaintext token keys', () => {
     it('rejects unknown keys with allowed fields list', () => {
       const error = catchConfigError(() =>
         validateConfig(makeValidRawConfig({ extraOption: true })),
       )
       expect(error.issues).toEqual([
-        'Unknown field "extraOption". Allowed fields: watchedRepos, agentEvePath, allowedUsers, pollIntervalSeconds, factoryCommand.',
+        'Unknown field "extraOption". Allowed fields: watchedRepos, agentEvePath, allowedUsers, pollIntervalSeconds, factoryCommand, workspaceRoot, allowRemoteStore.',
       ])
     })
 
