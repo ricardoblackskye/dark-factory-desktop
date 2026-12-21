@@ -385,128 +385,169 @@ export function createFactoryRunner(options: FactoryRunnerOptions): FactoryRunne
       let answerTempDir: string | undefined
       let answerFilePath: string | undefined
       let logStream: WriteStream | undefined
+      let logStreamError: Error | undefined
 
       try {
-        if (normalized.mode === 'resume' && normalized.replyBody !== undefined) {
-          answerTempDir = mkdtempSync(path.join(tempRootDir, 'dfd-answer-'))
-          if (process.platform !== 'win32') {
-            chmodSync(answerTempDir, 0o700)
+        try {
+          if (normalized.mode === 'resume' && normalized.replyBody !== undefined) {
+            answerTempDir = mkdtempSync(path.join(tempRootDir, 'dfd-answer-'))
+            if (process.platform !== 'win32') {
+              chmodSync(answerTempDir, 0o700)
+            }
+            answerFilePath = path.join(answerTempDir, 'answer.txt')
+            writeFileSync(answerFilePath, normalized.replyBody, {
+              encoding: 'utf8',
+              mode: 0o600,
+            })
+            if (process.platform !== 'win32') {
+              chmodSync(answerFilePath, 0o600)
+            }
           }
-          answerFilePath = path.join(answerTempDir, 'answer.txt')
-          writeFileSync(answerFilePath, normalized.replyBody, {
-            encoding: 'utf8',
-            mode: 0o600,
-          })
-          if (process.platform !== 'win32') {
-            chmodSync(answerFilePath, 0o600)
-          }
-        }
 
-        const spawnArgs = buildFactoryArgs(
-          [resolved.command, ...resolved.prefixArgs],
-          normalized,
-          answerFilePath,
-        )
+          const spawnArgs = buildFactoryArgs(
+            [resolved.command, ...resolved.prefixArgs],
+            normalized,
+            answerFilePath,
+          )
 
-        const logPath = buildRunLogPath(logsDir, normalized.repo, normalized.issue, startedAt)
-        mkdirSync(path.dirname(logPath), { recursive: true })
-        logStream = createWriteStream(logPath, { encoding: 'utf8', flags: 'w' })
-
-        const headerLines = [
-          '=== Dark Factory Run Start ===',
-          `startedAt: ${startedAt.toISOString()}`,
-          `repo: ${normalized.repo}`,
-          `issue: ${normalized.issue}`,
-          `mode: ${normalized.mode}`,
-          `cwd: ${agentEvePath}`,
-          `command: ${resolved.command}`,
-          `args: ${JSON.stringify(spawnArgs)}`,
-          '==============================',
-          '',
-        ]
-        logStream.write(redactSecrets(headerLines.join('\n'), options.secrets))
-
-        const { exitCode, signal } = await new Promise<{
-          exitCode: number | null
-          signal: NodeJS.Signals | null
-        }>((resolve, reject) => {
-          let settled = false
-          const child = spawnImpl(resolved.command, spawnArgs, {
-            cwd: agentEvePath,
-            stdio: ['ignore', 'pipe', 'pipe'],
-            shell: false,
+          const logPath = buildRunLogPath(logsDir, normalized.repo, normalized.issue, startedAt)
+          mkdirSync(path.dirname(logPath), { recursive: true })
+          logStream = createWriteStream(logPath, { encoding: 'utf8', flags: 'w' })
+          logStream.on('error', (error: Error) => {
+            if (logStreamError === undefined) {
+              logStreamError = error
+            }
           })
 
-          const writeChunk = (chunk: Buffer | string): void => {
-            const text = typeof chunk === 'string' ? chunk : chunk.toString('utf8')
-            logStream?.write(redactSecrets(text, options.secrets))
+          const writeLog = (text: string): void => {
+            if (logStream !== undefined && logStreamError === undefined && !logStream.destroyed) {
+              logStream.write(redactSecrets(text, options.secrets))
+            }
           }
 
-          child.stdout?.on('data', writeChunk)
-          child.stderr?.on('data', writeChunk)
+          const headerLines = [
+            '=== Dark Factory Run Start ===',
+            `startedAt: ${startedAt.toISOString()}`,
+            `repo: ${normalized.repo}`,
+            `issue: ${normalized.issue}`,
+            `mode: ${normalized.mode}`,
+            `cwd: ${agentEvePath}`,
+            `command: ${resolved.command}`,
+            `args: ${JSON.stringify(spawnArgs)}`,
+            '==============================',
+            '',
+          ]
+          writeLog(headerLines.join('\n'))
 
-          child.once('error', (error: Error) => {
-            if (settled) {
+          const { exitCode, signal } = await new Promise<{
+            exitCode: number | null
+            signal: NodeJS.Signals | null
+          }>((resolve, reject) => {
+            let settled = false
+
+            const rejectSpawnError = (error: unknown): void => {
+              if (settled) {
+                return
+              }
+              settled = true
+              const rawMessage = error instanceof Error ? error.message : String(error)
+              const redactedMessage = redactSecrets(rawMessage, options.secrets)
+              reject(
+                new FactoryRunnerError(
+                  `Failed to spawn factory runner for ${normalized.repo}#${normalized.issue}: ${redactedMessage}`,
+                ),
+              )
+            }
+
+            let child: ReturnType<typeof spawnImpl>
+            try {
+              child = spawnImpl(resolved.command, spawnArgs, {
+                cwd: agentEvePath,
+                stdio: ['ignore', 'pipe', 'pipe'],
+                shell: false,
+              })
+            } catch (error) {
+              rejectSpawnError(error)
               return
             }
-            settled = true
-            const redactedMessage = redactSecrets(error.message, options.secrets)
-            reject(
-              new FactoryRunnerError(
-                `Failed to spawn factory runner for ${normalized.repo}#${normalized.issue}: ${redactedMessage}`,
-              ),
+
+            const writeChunk = (chunk: Buffer | string): void => {
+              const text = typeof chunk === 'string' ? chunk : chunk.toString('utf8')
+              writeLog(text)
+            }
+
+            child.stdout?.setEncoding('utf8')
+            child.stderr?.setEncoding('utf8')
+            child.stdout?.on('data', writeChunk)
+            child.stderr?.on('data', writeChunk)
+
+            child.once('error', rejectSpawnError)
+
+            child.once('close', (code: number | null, closeSignal: NodeJS.Signals | null) => {
+              if (settled) {
+                return
+              }
+              settled = true
+              resolve({ exitCode: code, signal: closeSignal })
+            })
+          })
+
+          const finishedAt = now()
+          const durationMs = Math.max(0, finishedAt.getTime() - startedAt.getTime())
+
+          const footerLines = [
+            '',
+            '=== Dark Factory Run End ===',
+            `finishedAt: ${finishedAt.toISOString()}`,
+            `durationMs: ${durationMs}`,
+            `exitCode: ${exitCode === null ? 'null' : String(exitCode)}`,
+            `signal: ${signal ?? 'null'}`,
+            '============================',
+            '',
+          ]
+          writeLog(footerLines.join('\n'))
+          await closeWriteStream(logStream)
+          logStream = undefined
+          if (logStreamError !== undefined) {
+            const redactedMessage = redactSecrets(logStreamError.message, options.secrets)
+            throw new FactoryRunnerError(
+              `Failed to write factory log for ${normalized.repo}#${normalized.issue}: ${redactedMessage}`,
             )
-          })
+          }
 
-          child.once('close', (code: number | null, closeSignal: NodeJS.Signals | null) => {
-            if (settled) {
-              return
+          return {
+            status: 'completed',
+            ok: exitCode === 0 && signal === null,
+            exitCode,
+            signal,
+            logPath,
+            durationMs,
+            repo: normalized.repo,
+            issue: normalized.issue,
+            mode: normalized.mode,
+          }
+        } finally {
+          if (logStream !== undefined) {
+            try {
+              await closeWriteStream(logStream)
+            } catch {
+              // Best-effort cleanup; never mask primary error or skip temp-dir cleanup / lock release
             }
-            settled = true
-            resolve({ exitCode: code, signal: closeSignal })
-          })
-        })
-
-        const finishedAt = now()
-        const durationMs = Math.max(0, finishedAt.getTime() - startedAt.getTime())
-
-        const footerLines = [
-          '',
-          '=== Dark Factory Run End ===',
-          `finishedAt: ${finishedAt.toISOString()}`,
-          `durationMs: ${durationMs}`,
-          `exitCode: ${exitCode === null ? 'null' : String(exitCode)}`,
-          `signal: ${signal ?? 'null'}`,
-          '============================',
-          '',
-        ]
-        logStream.write(redactSecrets(footerLines.join('\n'), options.secrets))
-        await closeWriteStream(logStream)
-        logStream = undefined
-
-        return {
-          status: 'completed',
-          ok: exitCode === 0 && signal === null,
-          exitCode,
-          signal,
-          logPath,
-          durationMs,
-          repo: normalized.repo,
-          issue: normalized.issue,
-          mode: normalized.mode,
+          }
+          if (answerTempDir !== undefined) {
+            try {
+              rmSync(answerTempDir, {
+                recursive: true,
+                force: true,
+                maxRetries: 5,
+                retryDelay: 50,
+              })
+            } catch {
+              // Best-effort cleanup; never mask primary error or skip lock release
+            }
+          }
         }
       } finally {
-        if (logStream !== undefined) {
-          await closeWriteStream(logStream)
-        }
-        if (answerTempDir !== undefined) {
-          rmSync(answerTempDir, {
-            recursive: true,
-            force: true,
-            maxRetries: 5,
-            retryDelay: 50,
-          })
-        }
         activeRuns.delete(key)
       }
     },
