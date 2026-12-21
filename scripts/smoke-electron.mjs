@@ -10,11 +10,11 @@ const SECOND_INSTANCE_EXIT_TIMEOUT_MS = 15_000
 const SECOND_INSTANCE_SIGNAL_TIMEOUT_MS = 10_000
 const SHUTDOWN_TIMEOUT_MS = 10_000
 
-function spawnInstance(binary, args, stdinMode) {
+function spawnInstance(binary, args) {
   const env = { ...process.env }
   delete env.ELECTRON_RUN_AS_NODE
 
-  const child = spawn(binary, args, { env, stdio: [stdinMode, 'pipe', 'pipe'] })
+  const child = spawn(binary, args, { env, stdio: ['ignore', 'pipe', 'pipe'] })
   const instance = {
     child,
     stdout: '',
@@ -42,7 +42,7 @@ function spawnInstance(binary, args, stdinMode) {
       instance.exited = true
       reject(err)
     })
-    child.once('exit', (code, signal) => {
+    child.once('close', (code, signal) => {
       instance.exited = true
       instance.exitCode = code
       instance.exitSignal = signal
@@ -73,7 +73,7 @@ function waitForStdout(instance, marker, timeoutMs, label) {
     const cleanup = () => {
       clearTimeout(timer)
       instance.child.stdout.off('data', onData)
-      instance.child.off('exit', onExit)
+      instance.child.off('close', onClose)
       instance.child.off('error', onError)
     }
 
@@ -84,7 +84,7 @@ function waitForStdout(instance, marker, timeoutMs, label) {
       }
     }
 
-    const onExit = (code, signal) => {
+    const onClose = (code, signal) => {
       cleanup()
       if (instance.stdout.includes(marker)) {
         resolve()
@@ -108,7 +108,7 @@ function waitForStdout(instance, marker, timeoutMs, label) {
     }, timeoutMs)
 
     instance.child.stdout.on('data', onData)
-    instance.child.once('exit', onExit)
+    instance.child.once('close', onClose)
     instance.child.once('error', onError)
   })
 }
@@ -117,7 +117,7 @@ async function waitForExit(instance, timeoutMs, label) {
   let timer
   const timeoutPromise = new Promise((_, reject) => {
     timer = setTimeout(() => {
-      if (instance.child.exitCode === null) {
+      if (!instance.exited) {
         instance.child.kill()
       }
       reject(new Error(`Timed out after ${timeoutMs}ms waiting for ${label} to exit`))
@@ -158,10 +158,10 @@ async function run() {
   let second = null
 
   try {
-    first = spawnInstance(binary, args, 'ignore')
+    first = spawnInstance(binary, args)
     await waitForStdout(first, 'SMOKE_READY', STARTUP_TIMEOUT_MS, 'instance 1')
 
-    second = spawnInstance(binary, args, 'ignore')
+    second = spawnInstance(binary, args)
     const secondExit = await waitForExit(second, SECOND_INSTANCE_EXIT_TIMEOUT_MS, 'instance 2')
     if (secondExit.code !== 0) {
       throw new Error(
@@ -202,7 +202,7 @@ async function run() {
     process.exitCode = 1
   } finally {
     for (const instance of [second, first]) {
-      if (instance && instance.child.exitCode === null) {
+      if (instance && !instance.exited) {
         instance.child.kill()
       }
     }
