@@ -12,11 +12,20 @@ LOG_FILE: mega-linter.log
 
 # TypeScript Standard is incompatible with the TypeScript version used here;
 # type checking is handled by `npm run typecheck`.
-# DSKIM/DevSkim and cspell are covered elsewhere (cspell runs as `npm run cspell`).
+# JavaScript Standard is superseded by the project's own ESLint flat config + Prettier: standard
+# forbids trailing commas, which Prettier adds (trailingComma: all).
+# DevSkim is replaced by the secret scanners MegaLinter already runs; cspell runs in CI.
 DISABLE_LINTERS:
   - TYPESCRIPT_STANDARD
+  - JAVASCRIPT_STANDARD
   - REPOSITORY_DEVSKIM
   - SPELL_CSPELL
+
+# zizmor's online audit (artipacked / ref confusion) lists the referenced actions' tags through the
+# GitHub API; without the token it gets 401 Unauthorized and the audit fails. The workflow supplies
+# GITHUB_TOKEN, so allow zizmor to use it (same setting as the sibling repositories).
+ACTION_ZIZMOR_UNSECURED_ENV_VARIABLES:
+  - GITHUB_TOKEN
 
 # Generated or dependency directories that must never be linted.
 ADDITIONAL_EXCLUDED_DIRECTORIES:
