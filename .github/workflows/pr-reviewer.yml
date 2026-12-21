@@ -17,10 +17,14 @@ jobs:
     # bounds the whole job to avoid burning Actions minutes).
     timeout-minutes: 10
     steps:
-      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
-        with:
-          fetch-depth: 0 # Fetch all history for diff
-          persist-credentials: false # zizmor: avoid credential persistence via artifacts
+      # See ci.yml: this repository is SHA-256 and `actions/checkout` cannot fetch it.
+      - name: Checkout (git clone — SHA-256 repository)
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          git clone --depth 1 --branch "${GITHUB_HEAD_REF:-${GITHUB_REF_NAME}}" \
+            "https://x-access-token:${GITHUB_TOKEN}@github.com/${GITHUB_REPOSITORY}.git" .
+          git remote set-url origin "https://github.com/${GITHUB_REPOSITORY}"
       - name: Setup Node.js
         uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
         with:

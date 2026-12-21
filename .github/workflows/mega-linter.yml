@@ -23,12 +23,18 @@ jobs:
       pull-requests: write
 
     steps:
+      # See ci.yml: this repository is SHA-256 and `actions/checkout` cannot fetch it.
+      # Full clone (MegaLinter compares the pull-request diff with the default branch).
       - name: Checkout Code
-        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
-        with:
-          fetch-depth: 0
-          # MegaLinter compares the pull-request diff with the default branch.
-          persist-credentials: true
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          git clone "https://x-access-token:${GITHUB_TOKEN}@github.com/${GITHUB_REPOSITORY}.git" .
+          git remote set-url origin "https://github.com/${GITHUB_REPOSITORY}"
+          if [ -n "${GITHUB_HEAD_REF}" ]; then
+            git fetch origin "+refs/pull/${{ github.event.pull_request.number }}/merge:refs/remotes/pull/merge"
+            git checkout --detach refs/remotes/pull/merge
+          fi
 
       # Grype and Trivy bootstrap databases inside MegaLinter's Docker container.
       # Reclaim the runner's preinstalled images and SDKs before that bootstrap so
