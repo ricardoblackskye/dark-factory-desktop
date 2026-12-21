@@ -42,6 +42,8 @@ jobs:
           cache: npm
 
       - name: Install dependencies
+        env:
+          ELECTRON_SKIP_BINARY_DOWNLOAD: '1'
         run: npm ci
 
       - name: Lint
@@ -65,3 +67,40 @@ jobs:
 
       - name: Build
         run: npm run build
+
+  electron-smoke:
+    name: Electron Smoke
+    runs-on: ubuntu-24.04
+
+    steps:
+      # This repository's git object format is SHA-256. `actions/checkout` runs
+      # `git init` (a SHA-1 repository) and then `git fetch`, which the server rejects with
+      # "mismatched algorithms: client sha1; server sha256". `git clone` asks the server for its
+      # object format and adopts it, so the clone step below replaces the action.
+      - name: Checkout (git clone — SHA-256 repository)
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          git clone --depth 1 --branch "${GITHUB_HEAD_REF:-$GITHUB_REF_NAME}" \
+            "https://x-access-token:${GITHUB_TOKEN}@github.com/${GITHUB_REPOSITORY}.git" .
+          git remote set-url origin "${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}"
+
+      - name: Setup Node.js ${{ env.NODE_VERSION }}
+        uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
+        with:
+          node-version: ${{ env.NODE_VERSION }}
+          cache: npm
+
+      - name: Install dependencies
+        run: npm ci
+
+      - name: Install Electron binary
+        run: npx --no install-electron
+
+      - name: Run Electron smoke test
+        run: |
+          if command -v dbus-run-session >/dev/null 2>&1; then
+            dbus-run-session -- xvfb-run -a npm run smoke
+          else
+            xvfb-run -a npm run smoke
+          fi

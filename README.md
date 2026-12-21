@@ -15,8 +15,8 @@ alternative — no manual CLI re-run and no inbound tunnel.
 
 ## Status
 
-**Early** — the repository is at the baseline: tooling, tests, CI and docs. The application shell
-and the watcher are tracked in the epic
+**In progress** — the repository baseline (#2) and the Electron app shell & tray skeleton (#3) are
+in place. The watcher and remaining components are tracked in epic
 [#1](https://github.com/ricardoblackskye/dark-factory-desktop/issues/1).
 
 ## Requirements
@@ -28,24 +28,40 @@ and the watcher are tracked in the epic
 
 ```sh
 npm install
-npm run dev      # prints the application identity (baseline)
+npm run build    # compile src/ to dist/
+npm start        # launch the Electron tray app
+npm run dev      # print the CLI identity check
 npm test         # unit tests
+npm run smoke    # build and run the Electron headless smoke test
 ```
 
 ## Scripts
 
-| Script                  | What it does                               |
-| :---------------------- | :----------------------------------------- |
-| `npm run dev`           | run the CLI entry point (`tsx src/cli.ts`) |
-| `npm run build`         | compile `src/` to `dist/`                  |
-| `npm start`             | run the compiled `dist/cli.js`             |
-| `npm test`              | run the Vitest suite                       |
-| `npm run test:coverage` | run the suite with coverage                |
-| `npm run lint`          | ESLint                                     |
-| `npm run typecheck`     | `tsc --noEmit`                             |
-| `npm run format`        | Prettier write                             |
-| `npm run format:check`  | Prettier check                             |
-| `npm run cspell`        | spell check the tracked files              |
+| Script                  | What it does                                         |
+| :---------------------- | :--------------------------------------------------- |
+| `npm run dev`           | run the CLI identity check (`tsx src/cli.ts`)        |
+| `npm run build`         | compile `src/` to `dist/`                            |
+| `npm start`             | launch the compiled Electron tray app (`electron .`) |
+| `npm run smoke`         | build and run the Electron headless smoke test       |
+| `npm test`              | run the Vitest suite                                 |
+| `npm run test:coverage` | run the suite with coverage                          |
+| `npm run lint`          | ESLint                                               |
+| `npm run typecheck`     | `tsc --noEmit`                                       |
+| `npm run format`        | Prettier write                                       |
+| `npm run format:check`  | Prettier check                                       |
+| `npm run cspell`        | spell check the tracked files                        |
+
+## Start at login
+
+The tray menu includes a **Start at login** checkbox backed by Electron's
+`app.setLoginItemSettings` and `app.getLoginItemSettings`:
+
+- **Windows and macOS:** supported and persisted via the OS login-item API. On unpackaged Windows
+  development launches (`npm start` / `electron .`), the app passes `path: process.execPath` and
+  `args: [app.getAppPath()]` so Windows launches this app rather than bare `electron.exe`; full
+  packaged login-item registration lands with the installer in `#12`.
+- **Linux:** Electron's login-item API is a no-op on Linux, so the **Start at login** menu item is
+  disabled.
 
 ## Repository layout
 
@@ -53,7 +69,9 @@ npm test         # unit tests
 .github/workflows/    CI, MegaLinter, PR reviewer
 .husky/pre-commit     lint + typecheck on every commit
 .hermes/plans/        one plan per issue (YYYY-MM-DD_HHMM-<slug>.md)
+assets/               tray icon
 docs/                 architecture, testing, ADRs
+scripts/              Electron smoke test and PR reviewer
 src/                  application code
 tests/                Vitest unit tests
 ```

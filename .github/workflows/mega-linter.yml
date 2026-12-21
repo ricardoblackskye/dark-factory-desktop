@@ -62,6 +62,8 @@ jobs:
       # errors on @types/node etc.). --include=dev guards against
       # NODE_ENV=production omitting eslint etc.
       - name: Install dependencies (incl. dev) for MegaLinter ESLint
+        env:
+          ELECTRON_SKIP_BINARY_DOWNLOAD: '1'
         run: npm ci --include=dev
 
       - name: MegaLinter

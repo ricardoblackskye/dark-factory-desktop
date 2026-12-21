@@ -2,7 +2,7 @@
 
 `dark-factory-desktop` is the local application that connects a local instance of the Dark Factory
 (`agent-eve`) with the remote issue boards. This document is **the plan the repository is built
-to**; the baseline (#2) ships only the identity module.
+to**; the baseline (`#2`) and the Electron app shell & tray skeleton (`#3`) are implemented.
 
 ## The boundary
 
@@ -15,18 +15,18 @@ The app decides nothing. It notices what a human did and asks the Factory to act
 | OS-keychain token, config, local state ("last handled comment id"), backoff              | the bot marker (`🤖 **Eve** (Dark Factory)`), `<!-- dark-factory:plan -->`, allowed users (`resolveTriggerAllowedUsers`), "only a `blocked` holder may be adopted", ledger idempotency on the reply id |
 | calling the runner: `df:local-run -- --repo … --issue … [--resume --answer-file <file>]` | `classifyPlanResponse`, `runLocalRun`                                                                                                                                                                  |
 
-## Components (planned)
+## Components
 
-| Component                                        | Issue | State   |
-| :----------------------------------------------- | :---- | :------ |
-| App shell (tray/daemon, single instance)         | #3    | planned |
-| Configuration + OS-keychain token                | #4    | planned |
-| Factory contract — invoke the `agent-eve` runner | #5    | planned |
-| GitHub source adapter                            | #6    | planned |
-| Local state store — idempotency on comment id    | #7    | planned |
-| Watcher core — polling scheduler, backoff        | #8    | planned |
-| Tray UI + notifications                          | #9    | planned |
-| Test suite — fixtures, fake GitHub, end-to-end   | #10   | planned |
+| Component                                        | Issue | State                                                        |
+| :----------------------------------------------- | :---- | :----------------------------------------------------------- |
+| App shell (tray/daemon, single instance)         | #3    | implemented ([ADR 0001](docs/adr/0001-electron-tray-app.md)) |
+| Configuration + OS-keychain token                | #4    | planned                                                      |
+| Factory contract — invoke the `agent-eve` runner | #5    | planned                                                      |
+| GitHub source adapter                            | #6    | planned                                                      |
+| Local state store — idempotency on comment id    | #7    | planned                                                      |
+| Watcher core — polling scheduler, backoff        | #8    | planned                                                      |
+| Tray UI + notifications                          | #9    | planned                                                      |
+| Test suite — fixtures, fake GitHub, end-to-end   | #10   | planned                                                      |
 
 ## Event flow
 
@@ -46,7 +46,22 @@ Factory contract ──► npm run df:local-run -- --repo … --issue … [--res
 agent-eve (classifies approval / revision, runs the step, writes the ledger)
 ```
 
-## What the baseline contains
+## What is currently implemented
 
 - `src/index.ts` — `APP_NAME`, `APP_VERSION`, `describeApp()`
-- `src/cli.ts` — the entry point that prints the application identity
+- `src/cli.ts` — lightweight CLI identity check (`npm run dev`)
+- `src/shell.ts` — Electron-free pure helpers (tray menu descriptors, escaped settings HTML,
+  login-item options, smoke flag parsing)
+- `src/main.ts` — Electron main process (single-instance lock, system tray, placeholder settings
+  window, `--smoke` mode)
+- `assets/tray-icon.png` — 32×32 PNG tray icon
+- `scripts/smoke-electron.mjs` — Electron smoke test harness (`npm run smoke`)
+
+### Start at login
+
+The **Start at login** tray checkbox uses Electron's `app.setLoginItemSettings` and
+`app.getLoginItemSettings` on Windows and macOS. On unpackaged Windows launches (`npm start` /
+`electron .`), `src/shell.ts` supplies `path: process.execPath` and `args: [app.getAppPath()]` so
+Windows launches this app rather than bare `electron.exe` (full packaged registration comes with
+the installer in `#12`). On Linux, Electron's login-item API is a no-op, so the menu item is
+disabled.

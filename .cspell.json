@@ -12,20 +12,27 @@
   ],
   "words": [
     "agent-eve",
+    "appindicator",
+    "autostart",
     "behaviour",
     "cspell",
     "dark-factory-desktop",
+    "dbus",
     "eslint",
     "husky",
     "jscpd",
     "lychee",
     "megalinter",
+    "menubar",
+    "nativeimage",
     "openrouter",
     "prettier",
     "releasenotes",
     "ricardoblackskye",
+    "tauri",
     "tsconfig",
     "tsx",
-    "vitest"
+    "vitest",
+    "xvfb"
   ]
 }

@@ -3,9 +3,9 @@
 Every decision that changes how the application is built or operated is recorded here as an ADR,
 one file per record, numbered from `0001`.
 
-| ADR  | Title                                | Status       |
-| :--- | :----------------------------------- | :----------- |
-| 0001 | App shell choice (Electron vs Tauri) | planned — #3 |
+| ADR                               | Title                                | Status   |
+| :-------------------------------- | :----------------------------------- | :------- |
+| [0001](0001-electron-tray-app.md) | App shell choice (Electron vs Tauri) | accepted |
 
 ## How to add one
 
