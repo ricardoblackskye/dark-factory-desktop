@@ -15,6 +15,8 @@ const ALLOWED_KEYS = new Set([
   'allowedUsers',
   'pollIntervalSeconds',
   'factoryCommand',
+  'workspaceRoot',
+  'allowRemoteStore',
 ])
 
 const FORBIDDEN_SECRET_KEYS = new Set(
@@ -40,6 +42,8 @@ export interface AppConfig {
   allowedUsers: string[]
   pollIntervalSeconds: number
   factoryCommand: string[]
+  workspaceRoot?: string
+  allowRemoteStore?: boolean
 }
 
 export interface ResolveConfigPathOptions {
@@ -220,6 +224,30 @@ function validateFactoryCommand(value: unknown, issues: string[]): string[] {
   return normalized
 }
 
+function validateWorkspaceRoot(value: unknown, issues: string[]): string | undefined {
+  if (value === undefined) {
+    return undefined
+  }
+  if (typeof value !== 'string' || value.trim().length === 0) {
+    issues.push('Field "workspaceRoot" must be a non-empty string when provided.')
+    return undefined
+  }
+
+  return value.trim()
+}
+
+function validateAllowRemoteStore(value: unknown, issues: string[]): boolean | undefined {
+  if (value === undefined) {
+    return undefined
+  }
+  if (typeof value !== 'boolean') {
+    issues.push('Field "allowRemoteStore" must be a boolean when provided.')
+    return undefined
+  }
+
+  return value
+}
+
 export function validateConfig(raw: unknown, configPath?: string): AppConfig {
   if (typeof raw !== 'object' || raw === null || Array.isArray(raw)) {
     throw new ConfigError(['Configuration must be a JSON object.'], configPath)
@@ -227,6 +255,7 @@ export function validateConfig(raw: unknown, configPath?: string): AppConfig {
 
   const record = raw as Record<string, unknown>
   const issues: string[] = []
+  const allowedFieldsList = [...ALLOWED_KEYS].join(', ')
 
   for (const key of Object.keys(record)) {
     if (!ALLOWED_KEYS.has(key)) {
@@ -235,9 +264,7 @@ export function validateConfig(raw: unknown, configPath?: string): AppConfig {
           `Field "${key}" is not allowed: never store tokens or secrets in ${CONFIG_FILE_NAME}. Store your GitHub token in the OS keychain with "npm run setup".`,
         )
       } else {
-        issues.push(
-          `Unknown field "${key}". Allowed fields: watchedRepos, agentEvePath, allowedUsers, pollIntervalSeconds, factoryCommand.`,
-        )
+        issues.push(`Unknown field "${key}". Allowed fields: ${allowedFieldsList}.`)
       }
     }
   }
@@ -247,6 +274,8 @@ export function validateConfig(raw: unknown, configPath?: string): AppConfig {
   const allowedUsers = validateAllowedUsers(record.allowedUsers, issues)
   const pollIntervalSeconds = validatePollIntervalSeconds(record.pollIntervalSeconds, issues)
   const factoryCommand = validateFactoryCommand(record.factoryCommand, issues)
+  const workspaceRoot = validateWorkspaceRoot(record.workspaceRoot, issues)
+  const allowRemoteStore = validateAllowRemoteStore(record.allowRemoteStore, issues)
 
   if (issues.length > 0) {
     throw new ConfigError(issues, configPath)
@@ -258,6 +287,8 @@ export function validateConfig(raw: unknown, configPath?: string): AppConfig {
     allowedUsers,
     pollIntervalSeconds,
     factoryCommand,
+    ...(workspaceRoot !== undefined ? { workspaceRoot } : {}),
+    ...(allowRemoteStore !== undefined ? { allowRemoteStore } : {}),
   }
 }
 
