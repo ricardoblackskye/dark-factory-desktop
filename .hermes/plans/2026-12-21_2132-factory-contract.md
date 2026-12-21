@@ -3,7 +3,7 @@
 - **Issue:** ricardoblackskye/dark-factory-desktop#5 (parent epic #1)
 - **Branch:** `feat/5-factory-contract`
 - **Date:** 2026-12-21
-- **Status:** plan — awaiting review
+- **Status:** implemented
 
 ## Goal
 

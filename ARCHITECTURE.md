@@ -2,8 +2,8 @@
 
 `dark-factory-desktop` is the local application that connects a local instance of the Dark Factory
 (`agent-eve`) with the remote issue boards. This document is **the plan the repository is built
-to**; the baseline (`#2`), the Electron app shell & tray skeleton (`#3`), and the configuration
-model & OS keychain credentials (`#4`) are implemented.
+to**; the baseline (`#2`), the Electron app shell & tray skeleton (`#3`), the configuration model &
+OS keychain credentials (`#4`), and the Factory runner contract (`#5`) are implemented.
 
 ## The boundary
 
@@ -22,7 +22,7 @@ The app decides nothing. It notices what a human did and asks the Factory to act
 | :----------------------------------------------- | :---- | :----------------------------------------------------------- |
 | App shell (tray/daemon, single instance)         | #3    | implemented ([ADR 0001](docs/adr/0001-electron-tray-app.md)) |
 | Configuration + OS-keychain token                | #4    | implemented                                                  |
-| Factory contract — invoke the `agent-eve` runner | #5    | planned                                                      |
+| Factory contract — invoke the `agent-eve` runner | #5    | implemented                                                  |
 | GitHub source adapter                            | #6    | planned                                                      |
 | Local state store — idempotency on comment id    | #7    | planned                                                      |
 | Watcher core — polling scheduler, backoff        | #8    | planned                                                      |
@@ -57,6 +57,9 @@ agent-eve (classifies approval / revision, runs the step, writes the ledger)
 - `src/github-auth.ts` — GitHub token verification against `GET /user` (`verifyGitHubToken`)
 - `src/setup.ts` — injectable setup & verification flow (`runSetup`)
 - `src/setup-cli.ts` — thin CLI entry point for `npm run setup` and `npm run setup -- --verify`
+- `src/factory-runner.ts` — local `agent-eve` runner adapter (`createFactoryRunner`,
+  `validateAgentEvePath`, `buildFactoryArgs`, `resolveSpawnCommand`, `buildRunLogPath`, per-reply
+  `0600` answer file, redacted run logs, per-`repo#issue` concurrency guard)
 - `src/shell.ts` — Electron-free pure helpers (tray menu descriptors, escaped settings HTML,
   login-item options, smoke flag parsing)
 - `src/main.ts` — Electron main process (single-instance lock, system tray, placeholder settings
@@ -72,3 +75,21 @@ The **Start at login** tray checkbox uses Electron's `app.setLoginItemSettings` 
 Windows launches this app rather than bare `electron.exe` (full packaged registration comes with
 the installer in `#12`). On Linux, Electron's login-item API is a no-op, so the menu item is
 disabled.
+
+### Factory runner contract
+
+`src/factory-runner.ts` spawns `config.factoryCommand` (default `npm run df:local-run --`) in
+`config.agentEvePath` without a shell (`shell: false`, resolving `.cmd`/`.bat` shims on Windows via
+`resolveSpawnCommand`) and emits only the CLI flags accepted by `agent-eve`:
+
+- **Start:** `--repo <owner>/<repo> --issue <n> [--workspace-root <path>] [--allow-remote-store]`
+- **Resume:** same flags plus `--resume` and `--answer-file <path>` (written per reply with `0600`
+  permissions inside a dedicated temp directory and deleted in `finally`; reply text is never
+  passed on argv).
+
+`agent-eve`'s `scripts/dark-factory-local-run.ts` enforces a strict CLI argument allow-list
+(exiting with code `2` on unknown flags) and loads `agent-eve`'s own `.env.local` for local
+file-based vs. sandbox/hosted store configuration, so the desktop shell never duplicates those
+store or sandbox settings. Note: `dark-factory-desktop` passes `--answer-file <path>` cleanly per
+the contract; the one-line passthrough in `agent-eve`'s `scripts/dark-factory-local-run.ts` to
+forward `--answer-file` to the underlying runner is a known gap tracked separately in the epic.

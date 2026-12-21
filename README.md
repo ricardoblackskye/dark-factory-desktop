@@ -15,9 +15,9 @@ alternative — no manual CLI re-run and no inbound tunnel.
 
 ## Status
 
-**In progress** — the repository baseline (#2), the Electron app shell & tray skeleton (#3), and
-the configuration model & OS keychain credentials (#4) are in place. The watcher and remaining
-components are tracked in epic
+**In progress** — the repository baseline (#2), the Electron app shell & tray skeleton (#3), the
+configuration model & OS keychain credentials (#4), and the Factory runner contract (#5) are in
+place. The watcher and remaining components are tracked in epic
 [#1](https://github.com/ricardoblackskye/dark-factory-desktop/issues/1).
 
 ## Requirements
@@ -66,7 +66,8 @@ app-config directory (or from `DFD_CONFIG_PATH` when set):
 - **Linux:** `$XDG_CONFIG_HOME/dark-factory-desktop/dark-factory-desktop.config.json` (falls back
   to `~/.config/dark-factory-desktop/dark-factory-desktop.config.json`)
 
-All five fields are required and strictly validated:
+The five core fields are required and strictly validated, and two optional fields are supported
+(existing 5-field configs remain valid):
 
 ```json
 {
@@ -74,7 +75,9 @@ All five fields are required and strictly validated:
   "agentEvePath": "/path/to/agent-eve",
   "allowedUsers": ["your-github-login"],
   "pollIntervalSeconds": 30,
-  "factoryCommand": ["npm", "run", "df:local-run", "--"]
+  "factoryCommand": ["npm", "run", "df:local-run", "--"],
+  "workspaceRoot": "/path/to/workspaces",
+  "allowRemoteStore": false
 }
 ```
 
@@ -83,6 +86,8 @@ All five fields are required and strictly validated:
 - `allowedUsers`: non-empty array of GitHub usernames allowed to trigger runs.
 - `pollIntervalSeconds`: integer between `5` and `3600` seconds.
 - `factoryCommand`: non-empty `string[]` argv array used to invoke the local Factory runner.
+- `workspaceRoot` _(optional)_: non-empty path forwarded as `--workspace-root <path>`.
+- `allowRemoteStore` _(optional)_: boolean; when `true`, forwards `--allow-remote-store`.
 
 Plaintext token or secret keys (such as `githubToken`, `token`, `pat`, or `secret`) in
 `dark-factory-desktop.config.json` are explicitly refused.
@@ -100,6 +105,23 @@ npm run setup -- --verify  # verify the token currently stored in the OS keychai
 
 `npm run setup` verifies the token against `GET https://api.github.com/user` before saving it and
 logs only the authenticated GitHub login.
+
+## Factory runner
+
+`src/factory-runner.ts` validates `agentEvePath` and spawns `factoryCommand` in `agentEvePath`
+(without a shell) for **start** and **resume** runs:
+
+- **Flags:** `--repo <owner>/<repo> --issue <n>`, plus `--resume` and `--answer-file <path>` for
+  resume runs, and optional `--workspace-root <path>` / `--allow-remote-store` from config or the
+  run request.
+- **Per-reply answer file:** human replies are written to a dedicated per-reply `0600` file and
+  removed after the run completes — reply text is never passed on argv.
+- **Redacted run logs:** combined stdout/stderr is redacted and written to
+  `logs/<owner>/<repo>/<issue>-<timestamp>.log` with the recorded exit code.
+- **Per-ticket concurrency:** at most one active run per `repo#issue` is allowed at a time;
+  concurrent events for the same `repo#issue` are refused immediately with `busy`.
+- **Store & sandbox settings:** local file-based vs. sandbox/hosted store configuration remains in
+  `agent-eve`'s `.env.local` (never duplicated in `dark-factory-desktop` config).
 
 ## Environment variables
 
