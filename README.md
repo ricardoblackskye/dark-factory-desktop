@@ -15,8 +15,9 @@ alternative — no manual CLI re-run and no inbound tunnel.
 
 ## Status
 
-**In progress** — the repository baseline (#2) and the Electron app shell & tray skeleton (#3) are
-in place. The watcher and remaining components are tracked in epic
+**In progress** — the repository baseline (#2), the Electron app shell & tray skeleton (#3), and
+the configuration model & OS keychain credentials (#4) are in place. The watcher and remaining
+components are tracked in epic
 [#1](https://github.com/ricardoblackskye/dark-factory-desktop/issues/1).
 
 ## Requirements
@@ -28,6 +29,7 @@ in place. The watcher and remaining components are tracked in epic
 
 ```sh
 npm install
+npm run setup    # verify and store your GitHub token in the OS keychain
 npm run build    # compile src/ to dist/
 npm start        # launch the Electron tray app
 npm run dev      # print the CLI identity check
@@ -37,19 +39,76 @@ npm run smoke    # build and run the Electron headless smoke test
 
 ## Scripts
 
-| Script                  | What it does                                         |
-| :---------------------- | :--------------------------------------------------- |
-| `npm run dev`           | run the CLI identity check (`tsx src/cli.ts`)        |
-| `npm run build`         | compile `src/` to `dist/`                            |
-| `npm start`             | launch the compiled Electron tray app (`electron .`) |
-| `npm run smoke`         | build and run the Electron headless smoke test       |
-| `npm test`              | run the Vitest suite                                 |
-| `npm run test:coverage` | run the suite with coverage                          |
-| `npm run lint`          | ESLint                                               |
-| `npm run typecheck`     | `tsc --noEmit`                                       |
-| `npm run format`        | Prettier write                                       |
-| `npm run format:check`  | Prettier check                                       |
-| `npm run cspell`        | spell check the tracked files                        |
+| Script                  | What it does                                                                                       |
+| :---------------------- | :------------------------------------------------------------------------------------------------- |
+| `npm run dev`           | run the CLI identity check (`tsx src/cli.ts`)                                                      |
+| `npm run setup`         | verify and store the GitHub token in the OS keychain; pass `-- --verify` to check the stored token |
+| `npm run build`         | compile `src/` to `dist/`                                                                          |
+| `npm start`             | launch the compiled Electron tray app (`electron .`)                                               |
+| `npm run smoke`         | build and run the Electron headless smoke test                                                     |
+| `npm test`              | run the Vitest suite                                                                               |
+| `npm run test:coverage` | run the suite with coverage                                                                        |
+| `npm run lint`          | ESLint                                                                                             |
+| `npm run typecheck`     | `tsc --noEmit`                                                                                     |
+| `npm run format`        | Prettier write                                                                                     |
+| `npm run format:check`  | Prettier check                                                                                     |
+| `npm run cspell`        | spell check the tracked files                                                                      |
+
+## Configuration & credentials
+
+### Configuration file (`dark-factory-desktop.config.json`)
+
+By default, `dark-factory-desktop` reads `dark-factory-desktop.config.json` from your OS
+app-config directory (or from `DFD_CONFIG_PATH` when set):
+
+- **Windows:** `%APPDATA%\dark-factory-desktop\dark-factory-desktop.config.json`
+- **macOS:** `~/Library/Application Support/dark-factory-desktop/dark-factory-desktop.config.json`
+- **Linux:** `$XDG_CONFIG_HOME/dark-factory-desktop/dark-factory-desktop.config.json` (falls back
+  to `~/.config/dark-factory-desktop/dark-factory-desktop.config.json`)
+
+All five fields are required and strictly validated:
+
+```json
+{
+  "watchedRepos": ["owner/repo"],
+  "agentEvePath": "/path/to/agent-eve",
+  "allowedUsers": ["your-github-login"],
+  "pollIntervalSeconds": 30,
+  "factoryCommand": ["npm", "run", "df:local-run", "--"]
+}
+```
+
+- `watchedRepos`: non-empty array of `owner/repo` identifiers (case-insensitive duplicates rejected).
+- `agentEvePath`: non-empty path to the local `agent-eve` checkout.
+- `allowedUsers`: non-empty array of GitHub usernames allowed to trigger runs.
+- `pollIntervalSeconds`: integer between `5` and `3600` seconds.
+- `factoryCommand`: non-empty `string[]` argv array used to invoke the local Factory runner.
+
+Plaintext token or secret keys (such as `githubToken`, `token`, `pat`, or `secret`) in
+`dark-factory-desktop.config.json` are explicitly refused.
+
+### GitHub credentials (OS keychain)
+
+The GitHub personal access token is stored exclusively in the OS keychain via `@napi-rs/keyring`
+(Windows Credential Manager, macOS Keychain, or Linux Secret Service) — never in plaintext config
+files or logs:
+
+```sh
+npm run setup              # interactive masked prompt (or reads DFD_GITHUB_TOKEN)
+npm run setup -- --verify  # verify the token currently stored in the OS keychain
+```
+
+`npm run setup` verifies the token against `GET https://api.github.com/user` before saving it and
+logs only the authenticated GitHub login.
+
+## Environment variables
+
+See [`.env.example`](.env.example).
+
+| Variable           | Description                                                                                                           |
+| :----------------- | :-------------------------------------------------------------------------------------------------------------------- |
+| `DFD_CONFIG_PATH`  | Optional override for the path to `dark-factory-desktop.config.json` (defaults to the OS app-config directory).       |
+| `DFD_GITHUB_TOKEN` | Optional GitHub PAT for non-interactive `npm run setup` (verified against `GET /user` and stored in the OS keychain). |
 
 ## Start at login
 

@@ -2,7 +2,8 @@
 
 `dark-factory-desktop` is the local application that connects a local instance of the Dark Factory
 (`agent-eve`) with the remote issue boards. This document is **the plan the repository is built
-to**; the baseline (`#2`) and the Electron app shell & tray skeleton (`#3`) are implemented.
+to**; the baseline (`#2`), the Electron app shell & tray skeleton (`#3`), and the configuration
+model & OS keychain credentials (`#4`) are implemented.
 
 ## The boundary
 
@@ -20,7 +21,7 @@ The app decides nothing. It notices what a human did and asks the Factory to act
 | Component                                        | Issue | State                                                        |
 | :----------------------------------------------- | :---- | :----------------------------------------------------------- |
 | App shell (tray/daemon, single instance)         | #3    | implemented ([ADR 0001](docs/adr/0001-electron-tray-app.md)) |
-| Configuration + OS-keychain token                | #4    | planned                                                      |
+| Configuration + OS-keychain token                | #4    | implemented                                                  |
 | Factory contract — invoke the `agent-eve` runner | #5    | planned                                                      |
 | GitHub source adapter                            | #6    | planned                                                      |
 | Local state store — idempotency on comment id    | #7    | planned                                                      |
@@ -50,6 +51,12 @@ agent-eve (classifies approval / revision, runs the step, writes the ledger)
 
 - `src/index.ts` — `APP_NAME`, `APP_VERSION`, `describeApp()`
 - `src/cli.ts` — lightweight CLI identity check (`npm run dev`)
+- `src/logger.ts` — redacting safe logger (`redactSecrets`, `createSafeLogger`)
+- `src/config.ts` — configuration path resolution, strict validation, and loader (`resolveConfigPath`, `validateConfig`, `loadConfig`, `ConfigError`)
+- `src/keychain.ts` — OS keychain wrapper via `@napi-rs/keyring` (`SecretStore`, `createKeyringSecretStore`)
+- `src/github-auth.ts` — GitHub token verification against `GET /user` (`verifyGitHubToken`)
+- `src/setup.ts` — injectable setup & verification flow (`runSetup`)
+- `src/setup-cli.ts` — thin CLI entry point for `npm run setup` and `npm run setup -- --verify`
 - `src/shell.ts` — Electron-free pure helpers (tray menu descriptors, escaped settings HTML,
   login-item options, smoke flag parsing)
 - `src/main.ts` — Electron main process (single-instance lock, system tray, placeholder settings

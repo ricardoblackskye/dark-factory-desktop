@@ -9,10 +9,11 @@ export default defineConfig({
       provider: 'v8',
       reporter: ['text-summary', 'lcov', 'html'],
       reportsDirectory: 'coverage',
-      // Product code the unit suite is expected to cover. `src/cli.ts` and `src/main.ts` are thin
-      // entry points (the Electron runtime entry point is verified by `npm run smoke`).
+      // Product code the unit suite is expected to cover. `src/cli.ts`, `src/main.ts`, and
+      // `src/setup-cli.ts` are thin entry points (Electron runtime is verified by `npm run smoke`;
+      // setup logic is unit-tested in `src/setup.ts`).
       include: ['src/**/*.ts'],
-      exclude: ['src/cli.ts', 'src/main.ts', '**/*.test.ts'],
+      exclude: ['src/cli.ts', 'src/main.ts', 'src/setup-cli.ts', '**/*.test.ts'],
       reportOnFailure: true,
     },
   },
