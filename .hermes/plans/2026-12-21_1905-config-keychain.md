@@ -3,7 +3,7 @@
 - **Issue:** ricardoblackskye/dark-factory-desktop#4 (parent epic #1)
 - **Branch:** `feat/4-config-keychain`
 - **Date:** 2026-12-21
-- **Status:** plan — awaiting review
+- **Status:** implemented
 
 ## Goal
 

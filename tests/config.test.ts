@@ -1,4 +1,4 @@
-import { mkdtempSync, rmSync, writeFileSync } from 'node:fs'
+import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
 import { describe, expect, it } from 'vitest'
@@ -413,6 +413,20 @@ describe('loadConfig', () => {
       expect(error.message).toContain(`Invalid configuration (${filePath}):`)
     } finally {
       rmSync(tempDir, { recursive: true, force: true })
+    }
+  })
+})
+
+describe('.env.example documentation (AC5)', () => {
+  it('documents every variable in .env.example inside README.md', () => {
+    const envExample = readFileSync(new URL('../.env.example', import.meta.url), 'utf8')
+    const readme = readFileSync(new URL('../README.md', import.meta.url), 'utf8')
+
+    const variableNames = [...envExample.matchAll(/^([A-Z0-9_]+)=/gm)].map((match) => match[1])
+
+    expect(variableNames.length).toBeGreaterThan(0)
+    for (const variableName of variableNames) {
+      expect(readme).toContain(variableName)
     }
   })
 })
