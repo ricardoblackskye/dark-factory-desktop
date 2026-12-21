@@ -1,0 +1,31 @@
+{
+  "version": "0.2",
+  "language": "en",
+  "ignorePaths": [
+    "node_modules/**",
+    "dist/**",
+    "coverage/**",
+    "megalinter-reports/**",
+    "package-lock.json",
+    "scripts/pr-reviewer.js",
+    "*.log"
+  ],
+  "words": [
+    "agent-eve",
+    "behaviour",
+    "cspell",
+    "dark-factory-desktop",
+    "eslint",
+    "husky",
+    "jscpd",
+    "lychee",
+    "megalinter",
+    "openrouter",
+    "prettier",
+    "releasenotes",
+    "ricardoblackskye",
+    "tsconfig",
+    "tsx",
+    "vitest"
+  ]
+}

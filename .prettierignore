@@ -1,0 +1,7 @@
+node_modules
+dist
+coverage
+megalinter-reports
+package-lock.json
+scripts/pr-reviewer.js
+*.log

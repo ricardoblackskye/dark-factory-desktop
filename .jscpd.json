@@ -1,0 +1,21 @@
+{
+  "threshold": 5,
+  "ignore": [
+    "**/node_modules/**",
+    "**/.git/**",
+    "**/coverage/**",
+    "**/megalinter-reports/**",
+    "**/*cache*/**",
+    "**/*.json",
+    "**/*.yaml",
+    "**/*.yml",
+    "**/*.md",
+    "**/*.html",
+    "**/*.xml",
+    "**/*.jpg",
+    "**/*.png",
+    "**/*.svg",
+    "**/*.zip",
+    "**/*.bin"
+  ]
+}
