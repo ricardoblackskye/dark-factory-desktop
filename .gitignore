@@ -1,0 +1,37 @@
+# Dependencies
+node_modules/
+
+# Build output
+dist/
+*.tsbuildinfo
+
+# Test output
+coverage/
+test-results/
+
+# Logs
+*.log
+logs/
+
+# Environment
+.env
+.env.local
+.env.*.local
+!.env.example
+
+# MegaLinter output
+megalinter-reports/
+*-megalinter_file_names_*.txt
+
+# Local app state
+.local/
+
+# Scratch / logs produced while working on the repo
+.data/
+
+# OS / Editor
+.DS_Store
+Thumbs.db
+.idea/
+.vscode/*
+!.vscode/extensions.json

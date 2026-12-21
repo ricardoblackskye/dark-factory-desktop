@@ -1,0 +1,17 @@
+# Lychee ignore configuration
+# https://lychee.cli.rs/usage/ignore/
+
+# The repository's own issue and action URLs, which require a signed-in session for some checks.
+https://github.com/ricardoblackskye/dark-factory-desktop/issues/
+https://github.com/ricardoblackskye/dark-factory-desktop/actions/
+
+# Cross-repo links into the sibling repositories (agent-eve / WebFeedPOC).
+https://github.com/ricardoblackskye/agent-eve/issues/
+
+# The PR reviewer's webhook endpoint is POST-only and answers 402/405 to a link check.
+https://agent-eve-gold.vercel.app/api/github/webhook
+https://agent-eve-gold.vercel.app/
+
+# The CI checkout URLs are `https://x-access-token:***` — a token placeholder in the workflows,
+# not a real link.
+https://x-access-token/
