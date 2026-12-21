@@ -7,6 +7,7 @@ import {
   readdirSync,
   readFileSync,
   rmSync,
+  statSync,
   writeFileSync,
 } from 'node:fs'
 import os from 'node:os'
@@ -821,6 +822,111 @@ describe('createFactoryRunner', () => {
     })
   })
 
+  it('redacts a synthetic GitHub canary token split across separate stdout.write chunks', async () => {
+    await withAsyncTempDir('dfd-runner-redact-split-', async (tempDir) => {
+      const agentEveDir = path.join(tempDir, 'agent-eve')
+      const logsDir = path.join(tempDir, 'logs')
+      mkdirSync(agentEveDir, { recursive: true })
+
+      const part1 = ['ghp', 'Split'].join('_')
+      const part2 = 'CanaryToken0123456789'
+      const fullToken = `${part1}${part2}`
+
+      const fakeRunnerPath = path.join(tempDir, 'split-canary-runner.mjs')
+      writeFileSync(
+        fakeRunnerPath,
+        `
+const part1 = ${JSON.stringify(part1)}
+const part2 = ${JSON.stringify(part2)}
+process.stdout.write('token=' + part1)
+setTimeout(() => {
+  process.stdout.write(part2 + '\\n')
+  process.exit(0)
+}, 40)
+`,
+        'utf8',
+      )
+
+      const runner = createFactoryRunner({
+        config: {
+          agentEvePath: agentEveDir,
+          factoryCommand: [process.execPath, fakeRunnerPath],
+        },
+        logsDir,
+      })
+
+      const result = await runner.run({
+        repo: 'acme/widget',
+        issue: 100,
+        mode: 'start',
+      })
+
+      expect(result.status).toBe('completed')
+      if (result.status !== 'completed') {
+        throw new Error('Expected completed result')
+      }
+
+      const logContent = readFileSync(result.logPath, 'utf8')
+      expect(logContent).toContain('token=[REDACTED]')
+      expect(logContent).not.toContain(fullToken)
+      expect(logContent).not.toContain(part1)
+      expect(logContent).not.toContain(part2)
+      expect(logContent).not.toContain([part1, part2].join(''))
+    })
+  })
+
+  it('flushes trailing partial lines for stdout and stderr on close and redacts split stderr tokens', async () => {
+    await withAsyncTempDir('dfd-runner-partial-flush-', async (tempDir) => {
+      const agentEveDir = path.join(tempDir, 'agent-eve')
+      const logsDir = path.join(tempDir, 'logs')
+      mkdirSync(agentEveDir, { recursive: true })
+
+      const errPart1 = ['gho', 'Part1'].join('_')
+      const errPart2 = 'StderrSecret987654321'
+      const fullErrToken = `${errPart1}${errPart2}`
+
+      const fakeRunnerPath = path.join(tempDir, 'partial-flush-runner.mjs')
+      writeFileSync(
+        fakeRunnerPath,
+        `
+process.stdout.write('partial-stdout-no-newline')
+process.stderr.write('stderr-token=' + ${JSON.stringify(errPart1)})
+setTimeout(() => {
+  process.stderr.write(${JSON.stringify(errPart2)})
+  process.exit(0)
+}, 40)
+`,
+        'utf8',
+      )
+
+      const runner = createFactoryRunner({
+        config: {
+          agentEvePath: agentEveDir,
+          factoryCommand: [process.execPath, fakeRunnerPath],
+        },
+        logsDir,
+      })
+
+      const result = await runner.run({
+        repo: 'acme/widget',
+        issue: 101,
+        mode: 'start',
+      })
+
+      expect(result.status).toBe('completed')
+      if (result.status !== 'completed') {
+        throw new Error('Expected completed result')
+      }
+
+      const logContent = readFileSync(result.logPath, 'utf8')
+      expect(logContent).toContain('partial-stdout-no-newline')
+      expect(logContent).toContain('stderr-token=[REDACTED]')
+      expect(logContent).not.toContain(fullErrToken)
+      expect(logContent).not.toContain(errPart1)
+      expect(logContent).not.toContain(errPart2)
+    })
+  })
+
   it('writes 0600 answer file for resume runs, hides replyBody from argv/logs, and deletes it on exit 0', async () => {
     await withAsyncTempDir('dfd-runner-resume-ok-', async (tempDir) => {
       const agentEveDir = path.join(tempDir, 'agent-eve')
@@ -1480,6 +1586,95 @@ describe('createFactoryRunner', () => {
         expect(caught).toBeInstanceOf(mod.FactoryRunnerError)
         expect((caught as Error).message).toContain('primary spawn error')
         expect(runner.isRunning('acme/widget', 26)).toBe(false)
+      } finally {
+        vi.doUnmock('node:fs')
+        vi.resetModules()
+      }
+    })
+  })
+
+  it('rejects non-string options.config.agentEvePath with FactoryRunnerError instead of TypeError', async () => {
+    await withAsyncTempDir('dfd-runner-non-string-path-', async (tempDir) => {
+      const logsDir = path.join(tempDir, 'logs')
+      const runner = createFactoryRunner({
+        config: {
+          agentEvePath: undefined as unknown as string,
+          factoryCommand: ['npm', 'run', 'df:local-run', '--'],
+        },
+        logsDir,
+      })
+
+      await expect(
+        runner.run({
+          repo: 'acme/widget',
+          issue: 27,
+          mode: 'start',
+        }),
+      ).rejects.toThrow(new FactoryRunnerError('agentEvePath must be a non-empty string.'))
+    })
+  })
+
+  it('creates run logs with mode 0o600', async () => {
+    await withAsyncTempDir('dfd-runner-log-mode-', async (tempDir) => {
+      const agentEveDir = path.join(tempDir, 'agent-eve')
+      const logsDir = path.join(tempDir, 'logs')
+      mkdirSync(agentEveDir, { recursive: true })
+
+      const fsActual = await vi.importActual<typeof import('node:fs')>('node:fs')
+      let capturedCreateWriteStreamOptions: unknown
+
+      try {
+        vi.resetModules()
+        vi.doMock('node:fs', () => ({
+          ...fsActual,
+          createWriteStream: (filePath: string, opts: unknown) => {
+            capturedCreateWriteStreamOptions = opts
+            return fsActual.createWriteStream(
+              filePath,
+              opts as Parameters<typeof fsActual.createWriteStream>[1],
+            )
+          },
+        }))
+
+        const mod = await import('../src/factory-runner.js')
+        const okSpawn = vi.fn(() => {
+          const child = new EventEmitter() as ChildProcess
+          const stdout = new PassThrough()
+          const stderr = new PassThrough()
+          child.stdout = stdout
+          child.stderr = stderr
+          queueMicrotask(() => {
+            stdout.end('done\n')
+            stderr.end()
+            child.emit('close', 0, null)
+          })
+          return child
+        }) as unknown as typeof nodeSpawn
+
+        const runner = mod.createFactoryRunner({
+          config: {
+            agentEvePath: agentEveDir,
+            factoryCommand: [process.execPath, 'runner.mjs'],
+          },
+          logsDir,
+          spawnImpl: okSpawn,
+        })
+
+        const result = await runner.run({
+          repo: 'acme/widget',
+          issue: 28,
+          mode: 'start',
+        })
+
+        expect(result.status).toBe('completed')
+        expect(capturedCreateWriteStreamOptions).toEqual({
+          encoding: 'utf8',
+          flags: 'w',
+          mode: 0o600,
+        })
+        if (result.status === 'completed' && process.platform !== 'win32') {
+          expect(statSync(result.logPath).mode & 0o777).toBe(0o600)
+        }
       } finally {
         vi.doUnmock('node:fs')
         vi.resetModules()

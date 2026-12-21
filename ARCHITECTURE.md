@@ -79,8 +79,11 @@ disabled.
 ### Factory runner contract
 
 `src/factory-runner.ts` spawns `config.factoryCommand` (default `npm run df:local-run --`) in
-`config.agentEvePath` without a shell (`shell: false`, resolving `.cmd`/`.bat` shims on Windows via
-`resolveSpawnCommand`) and emits only the CLI flags accepted by `agent-eve`:
+`config.agentEvePath` without a shell (`shell: false`, with `resolveSpawnCommand` resolving
+`npm` / `npm.cmd` on Windows to `process.execPath` + `npm-cli.js`; note that when wired into
+Electron (`#8`/`#9`/`#12`) on Windows, `process.execPath` will be Electron, requiring
+`ELECTRON_RUN_AS_NODE=1` or explicit Node resolution) and emits only the CLI flags accepted by
+`agent-eve`:
 
 - **Start:** `--repo <owner>/<repo> --issue <n> [--workspace-root <path>] [--allow-remote-store]`
 - **Resume:** same flags plus `--resume` and `--answer-file <path>` (written per reply with `0600`

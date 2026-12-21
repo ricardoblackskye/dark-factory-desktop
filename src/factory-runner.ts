@@ -325,6 +325,37 @@ function buildRunKey(repo: string, issue: number): string {
   return `${repo.trim().toLowerCase()}#${issue}`
 }
 
+interface StreamLineWriter {
+  push: (chunk: Buffer | string) => void
+  flush: () => void
+}
+
+function createStreamLineWriter(writeLine: (line: string) => void): StreamLineWriter {
+  let buffer = ''
+
+  return {
+    push(chunk: Buffer | string): void {
+      const text = typeof chunk === 'string' ? chunk : chunk.toString('utf8')
+      buffer += text
+
+      let newlineIndex = buffer.indexOf('\n')
+      while (newlineIndex !== -1) {
+        const completeLine = buffer.slice(0, newlineIndex + 1)
+        buffer = buffer.slice(newlineIndex + 1)
+        writeLine(completeLine)
+        newlineIndex = buffer.indexOf('\n')
+      }
+    },
+    flush(): void {
+      if (buffer.length > 0) {
+        const trailing = buffer
+        buffer = ''
+        writeLine(trailing)
+      }
+    },
+  }
+}
+
 function closeWriteStream(stream: WriteStream): Promise<void> {
   if (stream.writableFinished || stream.destroyed) {
     return Promise.resolve()
@@ -364,8 +395,8 @@ export function createFactoryRunner(options: FactoryRunnerOptions): FactoryRunne
       }
 
       const normalized = validateRunRequest(mergedRequest)
+      validateAgentEvePath(options.config.agentEvePath, options.config.factoryCommand)
       const agentEvePath = options.config.agentEvePath.trim()
-      validateAgentEvePath(agentEvePath, options.config.factoryCommand)
       const resolved = resolveSpawnCommand(options.config.factoryCommand)
 
       const key = buildRunKey(normalized.repo, normalized.issue)
@@ -412,7 +443,16 @@ export function createFactoryRunner(options: FactoryRunnerOptions): FactoryRunne
 
           const logPath = buildRunLogPath(logsDir, normalized.repo, normalized.issue, startedAt)
           mkdirSync(path.dirname(logPath), { recursive: true })
-          logStream = createWriteStream(logPath, { encoding: 'utf8', flags: 'w' })
+          logStream = createWriteStream(logPath, { encoding: 'utf8', flags: 'w', mode: 0o600 })
+          if (process.platform !== 'win32') {
+            logStream.once('open', () => {
+              try {
+                chmodSync(logPath, 0o600)
+              } catch {
+                // Best-effort tightening; stream mode 0o600 already requested
+              }
+            })
+          }
           logStream.on('error', (error: Error) => {
             if (logStreamError === undefined) {
               logStreamError = error
@@ -439,6 +479,13 @@ export function createFactoryRunner(options: FactoryRunnerOptions): FactoryRunne
           ]
           writeLog(headerLines.join('\n'))
 
+          const stdoutWriter = createStreamLineWriter(writeLog)
+          const stderrWriter = createStreamLineWriter(writeLog)
+          const flushStreamWriters = (): void => {
+            stdoutWriter.flush()
+            stderrWriter.flush()
+          }
+
           const { exitCode, signal } = await new Promise<{
             exitCode: number | null
             signal: NodeJS.Signals | null
@@ -450,6 +497,7 @@ export function createFactoryRunner(options: FactoryRunnerOptions): FactoryRunne
                 return
               }
               settled = true
+              flushStreamWriters()
               const rawMessage = error instanceof Error ? error.message : String(error)
               const redactedMessage = redactSecrets(rawMessage, options.secrets)
               reject(
@@ -471,15 +519,12 @@ export function createFactoryRunner(options: FactoryRunnerOptions): FactoryRunne
               return
             }
 
-            const writeChunk = (chunk: Buffer | string): void => {
-              const text = typeof chunk === 'string' ? chunk : chunk.toString('utf8')
-              writeLog(text)
-            }
-
             child.stdout?.setEncoding('utf8')
             child.stderr?.setEncoding('utf8')
-            child.stdout?.on('data', writeChunk)
-            child.stderr?.on('data', writeChunk)
+            child.stdout?.on('data', stdoutWriter.push)
+            child.stderr?.on('data', stderrWriter.push)
+            child.stdout?.once('end', stdoutWriter.flush)
+            child.stderr?.once('end', stderrWriter.flush)
 
             child.once('error', rejectSpawnError)
 
@@ -488,6 +533,7 @@ export function createFactoryRunner(options: FactoryRunnerOptions): FactoryRunne
                 return
               }
               settled = true
+              flushStreamWriters()
               resolve({ exitCode: code, signal: closeSignal })
             })
           })
