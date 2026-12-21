@@ -26,10 +26,6 @@ jobs:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         with:
           persist-credentials: false
-          # Check out the PR head branch rather than the `refs/pull/N/merge` ref:
-          # on this repository the merge ref cannot be fetched by the Actions token
-          # ("couldn't find remote ref <sha>"), while the branch always can.
-          ref: ${{ github.head_ref || github.ref }}
 
       - name: Setup Node.js ${{ env.NODE_VERSION }}
         uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0

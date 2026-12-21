@@ -21,8 +21,6 @@ jobs:
         with:
           fetch-depth: 0 # Fetch all history for diff
           persist-credentials: false # zizmor: avoid credential persistence via artifacts
-          # See ci.yml: the refs/pull/N/merge ref cannot be fetched on this repo.
-          ref: ${{ github.head_ref || github.ref }}
       - name: Setup Node.js
         uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
         with:

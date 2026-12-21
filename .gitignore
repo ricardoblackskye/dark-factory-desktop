@@ -26,6 +26,9 @@ megalinter-reports/
 # Local app state
 .local/
 
+# Scratch / logs produced while working on the repo
+.data/
+
 # OS / Editor
 .DS_Store
 Thumbs.db
