@@ -1,0 +1,39 @@
+{
+  "name": "dark-factory-desktop",
+  "version": "0.1.0",
+  "description": "Local application that connects a local Dark Factory instance with remote issue boards.",
+  "private": true,
+  "type": "module",
+  "main": "dist/index.js",
+  "engines": {
+    "node": ">=24"
+  },
+  "scripts": {
+    "dev": "tsx src/cli.ts",
+    "build": "tsc -p tsconfig.build.json",
+    "start": "node dist/cli.js",
+    "test": "vitest run",
+    "test:watch": "vitest",
+    "test:coverage": "vitest run --coverage",
+    "lint": "eslint .",
+    "typecheck": "tsc --noEmit",
+    "format": "prettier --write .",
+    "format:check": "prettier --check .",
+    "cspell": "cspell \"**/*.{ts,md,json,yml,yaml}\" --no-progress",
+    "prepare": "husky"
+  },
+  "devDependencies": {
+    "@eslint/js": "^9.39.5",
+    "@types/node": "^24.13.3",
+    "@vitest/coverage-v8": "^4.1.12",
+    "cspell": "^10.7.0",
+    "eslint": "^9.39.5",
+    "globals": "^15.15.0",
+    "husky": "^9.1.7",
+    "prettier": "^3.9.10",
+    "tsx": "^4.23.16",
+    "typescript": "^5.9.3",
+    "typescript-eslint": "^8.73.0",
+    "vitest": "^4.1.12"
+  }
+}
