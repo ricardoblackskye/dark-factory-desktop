@@ -1,3 +1,4 @@
+import { existsSync } from 'node:fs'
 import path from 'node:path'
 
 import {
@@ -144,25 +145,43 @@ function openSettingsWindow(): void {
   })
 }
 
+const SMOKE_SAFETY_TIMEOUT_MS = 30_000
+const SMOKE_POLL_INTERVAL_MS = 100
+
 function wireSmokeShutdown(): void {
+  const quitSentinelPath = path.join(app.getPath('userData'), '.smoke-quit')
   let quitting = false
-  const shutdown = (): void => {
+  let pollTimer: ReturnType<typeof setInterval> | null = null
+  let safetyTimer: ReturnType<typeof setTimeout> | null = null
+
+  const requestSmokeShutdown = (): void => {
     if (quitting) {
       return
     }
     quitting = true
+    if (pollTimer) {
+      clearInterval(pollTimer)
+      pollTimer = null
+    }
+    if (safetyTimer) {
+      clearTimeout(safetyTimer)
+      safetyTimer = null
+    }
     app.quit()
   }
 
-  process.stdin.resume()
-  process.stdin.on('data', (chunk: Buffer | string) => {
-    if (chunk.toString().includes('QUIT')) {
-      shutdown()
+  pollTimer = setInterval(() => {
+    if (existsSync(quitSentinelPath)) {
+      requestSmokeShutdown()
     }
-  })
-  process.stdin.once('end', shutdown)
-  process.once('SIGINT', shutdown)
-  process.once('SIGTERM', shutdown)
+  }, SMOKE_POLL_INTERVAL_MS)
+  pollTimer.unref()
+
+  safetyTimer = setTimeout(requestSmokeShutdown, SMOKE_SAFETY_TIMEOUT_MS)
+  safetyTimer.unref()
+
+  process.once('SIGINT', requestSmokeShutdown)
+  process.once('SIGTERM', requestSmokeShutdown)
 }
 
 const gotLock = app.requestSingleInstanceLock()
