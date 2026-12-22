@@ -142,7 +142,7 @@ function validatePersistedState(parsed: unknown, filePath: string): PersistedSta
     )
   }
 
-  const validatedIssues: Record<string, IssueStateRecord> = {}
+  const validatedIssues = Object.create(null) as Record<string, IssueStateRecord>
 
   for (const [key, rawRecord] of Object.entries(parsed.issues)) {
     if (!isPlainObject(rawRecord)) {
@@ -208,7 +208,10 @@ function loadStateFile(filePath: string): PersistedStateFile {
     rawText = readFileSync(filePath, 'utf8')
   } catch (error) {
     if (getErrorCode(error) === 'ENOENT') {
-      return { version: STATE_SCHEMA_VERSION, issues: {} }
+      return {
+        version: STATE_SCHEMA_VERSION,
+        issues: Object.create(null) as Record<string, IssueStateRecord>,
+      }
     }
     throw new StateStoreError(
       `Failed to read state store at "${filePath}": ${getErrorMessage(error)}`,
@@ -338,13 +341,20 @@ export function createStateStore(options?: CreateStateStoreOptions): StateStore 
         return record.lastHandledCommentId === id || record.handledCommentIds.includes(id)
       }
 
-      return record.lastHandledStartTimestamp === event.timestamp
+      return record.lastHandledStartTimestamp === event.timestamp.trim()
     },
 
     markHandled(event: SourceEvent): void {
       if (event.type === 'comment-created' && event.commentId.trim().length === 0) {
         throw new StateStoreError(
           `Cannot mark comment-created event with empty commentId for ${event.repo}#${event.issue}`,
+          filePath,
+        )
+      }
+
+      if (event.type === 'issue-labelled' && event.timestamp.trim().length === 0) {
+        throw new StateStoreError(
+          'Cannot mark issue-labelled event handled: timestamp must be a non-empty string.',
           filePath,
         )
       }
@@ -374,7 +384,7 @@ export function createStateStore(options?: CreateStateStoreOptions): StateStore 
           }
         }
       } else {
-        nextRecord.lastHandledStartTimestamp = event.timestamp
+        nextRecord.lastHandledStartTimestamp = event.timestamp.trim()
       }
 
       nextRecord.updatedAt = now().toISOString()

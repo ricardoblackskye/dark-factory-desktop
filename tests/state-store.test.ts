@@ -1,4 +1,5 @@
 import {
+  existsSync,
   mkdirSync,
   mkdtempSync,
   readdirSync,
@@ -546,6 +547,95 @@ describe('AC4: marked handled immediately upon runner invocation', () => {
       expect(store.hasHandled(event2)).toBe(true)
       const restartedStore = createStateStore({ statePath })
       expect(restartedStore.hasHandled(event2)).toBe(true)
+    })
+  })
+})
+
+describe('validation and prototype-pollution guards', () => {
+  it('throws StateStoreError on blank/whitespace issue-labelled timestamp without writing a file, and trims valid timestamps', async () => {
+    await withTempDir((dir) => {
+      const statePath = path.join(dir, STATE_FILE_NAME)
+      const store = createStateStore({ statePath })
+
+      for (const badTimestamp of ['', '   ', '\t\n']) {
+        let caught: unknown
+        try {
+          store.markHandled(makeLabelEvent({ timestamp: badTimestamp }))
+        } catch (error) {
+          caught = error
+        }
+
+        expect(caught).toBeInstanceOf(StateStoreError)
+        expect((caught as StateStoreError).statePath).toBe(path.resolve(statePath))
+        expect((caught as StateStoreError).message).toBe(
+          'Cannot mark issue-labelled event handled: timestamp must be a non-empty string.',
+        )
+        expect(existsSync(statePath)).toBe(false)
+      }
+
+      const paddedEvent = makeLabelEvent({ timestamp: '  2026-04-01T09:00:00Z  ' })
+      store.markHandled(paddedEvent)
+
+      const persisted = JSON.parse(readFileSync(statePath, 'utf8'))
+      expect(persisted.issues['acme/widget#42'].lastHandledStartTimestamp).toBe(
+        '2026-04-01T09:00:00Z',
+      )
+      expect(store.hasHandled(makeLabelEvent({ timestamp: '2026-04-01T09:00:00Z' }))).toBe(true)
+      expect(store.hasHandled(paddedEvent)).toBe(true)
+    })
+  })
+
+  it('does not call invoke in dispatchEventIdempotently when markHandled throws', async () => {
+    await withTempDir(async (dir) => {
+      const statePath = path.join(dir, STATE_FILE_NAME)
+      const store = createStateStore({ statePath })
+      const invoke = vi.fn(async () => 'should-not-run')
+
+      await expect(
+        dispatchEventIdempotently(store, makeCommentEvent({ commentId: '   ' }), invoke),
+      ).rejects.toThrow(StateStoreError)
+
+      await expect(
+        dispatchEventIdempotently(store, makeLabelEvent({ timestamp: '   ' }), invoke),
+      ).rejects.toThrow(StateStoreError)
+
+      expect(invoke).not.toHaveBeenCalled()
+      expect(existsSync(statePath)).toBe(false)
+    })
+  })
+
+  it('does not pollute Object.prototype when loading a state file with a "__proto__" key in issues', async () => {
+    await withTempDir((dir) => {
+      const statePath = path.join(dir, STATE_FILE_NAME)
+      const craftedJson = `{
+  "version": 1,
+  "issues": {
+    "__proto__": {
+      "lastHandledCommentId": "999",
+      "handledCommentIds": ["999"],
+      "updatedAt": "2026-04-01T00:00:00Z",
+      "polluted": true
+    }
+  }
+}
+`
+      writeFileSync(statePath, craftedJson, 'utf8')
+
+      const store = createStateStore({ statePath })
+
+      expect(({} as Record<string, unknown>).polluted).toBeUndefined()
+      expect((Object.prototype as Record<string, unknown>).polluted).toBeUndefined()
+      expect(store.getLastHandledCommentId('acme/widget', 42)).toBeNull()
+
+      store.markHandled(makeCommentEvent({ commentId: '9001' }))
+      expect(({} as Record<string, unknown>).polluted).toBeUndefined()
+      expect(store.getLastHandledCommentId('acme/widget', 42)).toBe('9001')
+
+      const persistedRaw = readFileSync(statePath, 'utf8')
+      const parsed = JSON.parse(persistedRaw) as { issues: Record<string, unknown> }
+      expect(Object.getPrototypeOf(parsed.issues)).toBe(Object.prototype)
+      expect(Object.prototype.hasOwnProperty.call(parsed.issues, '__proto__')).toBe(true)
+      expect(Object.prototype.hasOwnProperty.call(parsed.issues, 'acme/widget#42')).toBe(true)
     })
   })
 })
