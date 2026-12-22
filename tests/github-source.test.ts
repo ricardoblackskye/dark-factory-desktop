@@ -290,6 +290,23 @@ describe('parseRateLimitBackoff', () => {
     ).toEqual({ rateLimited: false })
   })
 
+  it('prefers Retry-After over X-RateLimit-Reset when both headers are present', () => {
+    const resetEpochSeconds = Math.floor(fixedNow.getTime() / 1_000) + 300
+    const headers = new Headers({
+      'retry-after': '12',
+      'x-ratelimit-remaining': '0',
+      'x-ratelimit-reset': String(resetEpochSeconds),
+    })
+    expect(parseRateLimitBackoff(429, headers, fixedNow)).toEqual({
+      rateLimited: true,
+      retryAfterMs: 12_000,
+    })
+    expect(parseRateLimitBackoff(403, headers, fixedNow)).toEqual({
+      rateLimited: true,
+      retryAfterMs: 12_000,
+    })
+  })
+
   it('uses current time when now parameter is omitted', () => {
     const result = parseRateLimitBackoff(429, new Headers({ 'retry-after': '15' }))
     expect(result).toEqual({ rateLimited: true, retryAfterMs: 15_000 })
@@ -305,12 +322,12 @@ describe('extractIssueNumberFromUrl', () => {
   })
 
   it('returns null for invalid URLs, zero, PR URLs, or unsafe integers', () => {
-    expect(extractIssueNumberFromUrl('https://api.github.com/repos/octocat/hello/issues/0')).toBe(
-      null,
-    )
-    expect(extractIssueNumberFromUrl('https://api.github.com/repos/octocat/hello/pulls/12')).toBe(
-      null,
-    )
+    expect(
+      extractIssueNumberFromUrl('https://api.github.com/repos/octocat/hello/issues/0'),
+    ).toBeNull()
+    expect(
+      extractIssueNumberFromUrl('https://api.github.com/repos/octocat/hello/pulls/12'),
+    ).toBeNull()
     expect(
       extractIssueNumberFromUrl('https://api.github.com/repos/octocat/hello/issues/abc'),
     ).toBeNull()
@@ -660,6 +677,7 @@ describe('createGitHubSource', () => {
       const gErr = err as GitHubSourceError
       expect(gErr.status).toBe(500)
       expect(gErr.message).not.toContain(secretToken)
+      expect(gErr.message).toContain('[REDACTED]')
       return true
     })
 
@@ -711,6 +729,230 @@ describe('createGitHubSource', () => {
     }
 
     expect(fetchMock).not.toHaveBeenCalled()
+  })
+
+  it('deduplicates inclusive since boundary issues and comments while emitting distinct items at the same timestamp', async () => {
+    const T1 = '2026-12-22T10:00:00Z'
+    const issue42 = {
+      id: 10042,
+      number: 42,
+      state: 'open',
+      body: 'Issue 42 at T1',
+      user: { login: 'alice', type: 'User' },
+      labels: [{ name: 'dark-factory' }],
+      created_at: '2026-12-22T09:50:00Z',
+      updated_at: T1,
+    }
+    const parked44 = {
+      id: 10044,
+      number: 44,
+      state: 'open',
+      body: 'Parked issue 44 at T1',
+      user: { login: 'alice', type: 'User' },
+      labels: [{ name: 'dark-factory' }, { name: 'needs-answer' }],
+      created_at: '2026-12-22T09:51:00Z',
+      updated_at: T1,
+    }
+    const issue45SameSecond = {
+      id: 10045,
+      number: 45,
+      state: 'open',
+      body: 'New issue 45 at T1',
+      user: { login: 'bob', type: 'User' },
+      labels: [{ name: 'dark-factory' }],
+      created_at: T1,
+      updated_at: T1,
+    }
+    const comment9001 = {
+      id: 9001,
+      issue_url: 'https://api.github.com/repos/acme/widget/issues/44',
+      body: 'First answer at T1',
+      user: { login: 'alice', type: 'User' },
+      created_at: T1,
+      updated_at: T1,
+    }
+    const comment9002SameSecond = {
+      id: 9002,
+      issue_url: 'https://api.github.com/repos/acme/widget/issues/44',
+      body: 'Second answer at T1',
+      user: { login: 'bob', type: 'User' },
+      created_at: T1,
+      updated_at: T1,
+    }
+
+    let step = 0
+    const fetchMock = vi.fn<typeof fetch>(async (input) => {
+      const url = String(input)
+      if (url.includes('/issues/comments')) {
+        if (step === 1) {
+          return jsonResponse([comment9001])
+        }
+        if (step === 2) {
+          return jsonResponse([comment9001])
+        }
+        if (step === 3) {
+          return jsonResponse([comment9001, comment9002SameSecond])
+        }
+        return jsonResponse([comment9001, comment9002SameSecond])
+      }
+      if (step === 1) {
+        return jsonResponse([issue42, parked44])
+      }
+      if (step === 2) {
+        return jsonResponse([issue42, parked44])
+      }
+      if (step === 3) {
+        return jsonResponse([issue42, parked44, issue45SameSecond])
+      }
+      return jsonResponse([issue42, parked44, issue45SameSecond])
+    })
+
+    const source = createGitHubSource({ fetchImpl: fetchMock })
+
+    // Poll 1: emits issue #42 and comment 9001, records both at T1 in seenAtSince
+    step = 1
+    const poll1 = await source.poll('acme/widget')
+    expect(poll1.events.map((e) => `${e.type}:${e.issue}:${e.commentId ?? ''}`)).toEqual([
+      'issue-labelled:42:',
+      'comment-created:44:9001',
+    ])
+
+    // Poll 2 (since=T1): GitHub echoes boundary issue #42, parked #44, and boundary comment 9001 -> emits []
+    step = 2
+    const poll2 = await source.poll('acme/widget')
+    expect(poll2.events).toEqual([])
+
+    // Poll 3 (since=T1): echoes #42, #44, 9001 AND adds distinct issue #45 and comment 9002 at exact same T1
+    step = 3
+    const poll3 = await source.poll('acme/widget')
+    expect(poll3.events.map((e) => `${e.type}:${e.issue}:${e.commentId ?? ''}`)).toEqual([
+      'issue-labelled:45:',
+      'comment-created:44:9002',
+    ])
+
+    // Poll 4 (since=T1): #45 and 9002 were merged into seenAtSince, so echoing everything emits []
+    step = 4
+    const poll4 = await source.poll('acme/widget')
+    expect(poll4.events).toEqual([])
+  })
+
+  it('does not mutate seenAtSince on 403/429 rate limits so retries still emit new boundary items', async () => {
+    const T1 = '2026-12-22T10:00:00Z'
+    const fixedNow = new Date('2026-12-22T10:00:00.000Z')
+    const issue42 = {
+      id: 10042,
+      number: 42,
+      state: 'open',
+      body: 'Issue 42',
+      user: { login: 'alice', type: 'User' },
+      labels: [{ name: 'dark-factory' }],
+      created_at: T1,
+      updated_at: T1,
+    }
+    const parked44 = {
+      id: 10044,
+      number: 44,
+      state: 'open',
+      body: 'Parked 44',
+      user: { login: 'alice', type: 'User' },
+      labels: [{ name: 'dark-factory' }, { name: 'needs-answer' }],
+      created_at: T1,
+      updated_at: T1,
+    }
+    const issue45SameSecond = {
+      id: 10045,
+      number: 45,
+      state: 'open',
+      body: 'Issue 45',
+      user: { login: 'bob', type: 'User' },
+      labels: [{ name: 'dark-factory' }],
+      created_at: T1,
+      updated_at: T1,
+    }
+    const comment9000 = {
+      id: 9000,
+      issue_url: 'https://api.github.com/repos/acme/widget/issues/44',
+      body: 'Comment 9000',
+      user: { login: 'alice', type: 'User' },
+      created_at: T1,
+      updated_at: T1,
+    }
+    const comment9001 = {
+      id: 9001,
+      issue_url: 'https://api.github.com/repos/acme/widget/issues/44',
+      body: 'Comment 9001',
+      user: { login: 'alice', type: 'User' },
+      created_at: T1,
+      updated_at: T1,
+    }
+
+    let step = 0
+    const fetchMock = vi.fn<typeof fetch>(async (input) => {
+      const url = String(input)
+      if (url.includes('/issues/comments')) {
+        if (step === 1) {
+          return jsonResponse([comment9000])
+        }
+        if (step === 2) {
+          return jsonResponse(
+            { message: 'Too many requests' },
+            { status: 429, headers: { 'retry-after': '30' } },
+          )
+        }
+        return jsonResponse([comment9000, comment9001])
+      }
+
+      if (step === 1) {
+        return jsonResponse([issue42, parked44])
+      }
+      if (step === 2) {
+        // /issues succeeds with new #45 at T1 before /issues/comments hits 429
+        return jsonResponse([issue42, parked44, issue45SameSecond])
+      }
+      if (step === 3) {
+        // 403 rate limit on /issues
+        return jsonResponse(
+          { message: 'API rate limit exceeded' },
+          {
+            status: 403,
+            headers: {
+              'x-ratelimit-remaining': '0',
+              'x-ratelimit-reset': String(Math.floor(fixedNow.getTime() / 1_000) + 60),
+            },
+          },
+        )
+      }
+      return jsonResponse([issue42, parked44, issue45SameSecond])
+    })
+
+    const source = createGitHubSource({ fetchImpl: fetchMock, now: () => fixedNow })
+
+    // Poll 1: commits issues.seenAtSince = {42:T1, 44:T1} and comments.seenAtSince = {9000}
+    step = 1
+    const poll1 = await source.poll('acme/widget')
+    expect(poll1.events.map((e) => `${e.type}:${e.issue}:${e.commentId ?? ''}`)).toEqual([
+      'issue-labelled:42:',
+      'comment-created:44:9000',
+    ])
+
+    // Poll 2: /issues sees #45 at T1, then /issues/comments returns 429 -> must NOT commit #45 into seenAtSince
+    step = 2
+    const poll2 = await source.poll('acme/widget')
+    expect(poll2).toEqual({ events: [], rateLimited: true, retryAfterMs: 30_000 })
+
+    // Poll 3: /issues returns 403 rate limit -> must NOT mutate cursors
+    step = 3
+    const poll3 = await source.poll('acme/widget')
+    expect(poll3).toEqual({ events: [], rateLimited: true, retryAfterMs: 60_000 })
+
+    // Poll 4: retry succeeds -> #42 and 9000 stay deduplicated from Poll 1; #45 and 9001 ARE emitted
+    step = 4
+    const poll4 = await source.poll('acme/widget')
+    expect(poll4.rateLimited).toBeUndefined()
+    expect(poll4.events.map((e) => `${e.type}:${e.issue}:${e.commentId ?? ''}`)).toEqual([
+      'issue-labelled:45:',
+      'comment-created:44:9001',
+    ])
   })
 
   it('satisfies the board-agnostic IssueSource seam identically to a stub Linear source', async () => {

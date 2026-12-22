@@ -27,24 +27,33 @@ export type GitHubCommentLike = { user?: GitHubUserLike; body?: string | null }
 export type RateLimitBackoffResult =
   { rateLimited: true; retryAfterMs: number } | { rateLimited: false }
 
-export function isBotAuthor(user: GitHubUserLike): boolean {
+function extractHumanLogin(user: GitHubUserLike): string | null {
   if (!user) {
-    return true
+    return null
   }
 
-  if (typeof user.login !== 'string' || user.login.trim().length === 0) {
-    return true
+  if (typeof user.login !== 'string') {
+    return null
+  }
+
+  const trimmed = user.login.trim()
+  if (trimmed.length === 0) {
+    return null
   }
 
   if (typeof user.type === 'string' && user.type.trim().toLowerCase() === 'bot') {
-    return true
+    return null
   }
 
-  if (user.login.trim().toLowerCase().endsWith('[bot]')) {
-    return true
+  if (trimmed.toLowerCase().endsWith('[bot]')) {
+    return null
   }
 
-  return false
+  return trimmed
+}
+
+export function isBotAuthor(user: GitHubUserLike): boolean {
+  return extractHumanLogin(user) === null
 }
 
 export function isFactoryBotComment(comment: GitHubCommentLike): boolean {
@@ -144,6 +153,12 @@ export interface GitHubSourceOptions {
 interface EndpointCursor {
   since?: string
   etag?: string
+  seenAtSince: Set<string>
+}
+
+interface BoundaryItem {
+  timestamp: string
+  key: string
 }
 
 interface RepoState {
@@ -252,6 +267,7 @@ function compareIsoTimestamps(a: string, b: string): number {
 function advanceCursor(
   cursor: EndpointCursor,
   timestamps: string[],
+  boundaryItems: BoundaryItem[],
   responseEtag: string | undefined,
 ): EndpointCursor {
   let maxTimestamp: string | undefined
@@ -262,12 +278,28 @@ function advanceCursor(
   }
 
   if (maxTimestamp && (!cursor.since || compareIsoTimestamps(maxTimestamp, cursor.since) > 0)) {
-    return { since: maxTimestamp }
+    const seenAtSince = new Set<string>()
+    for (const item of boundaryItems) {
+      if (item.timestamp === maxTimestamp) {
+        seenAtSince.add(item.key)
+      }
+    }
+    return { since: maxTimestamp, seenAtSince }
+  }
+
+  const seenAtSince = new Set<string>(cursor.seenAtSince)
+  if (cursor.since) {
+    for (const item of boundaryItems) {
+      if (item.timestamp === cursor.since) {
+        seenAtSince.add(item.key)
+      }
+    }
   }
 
   return {
     since: cursor.since,
     etag: responseEtag ?? cursor.etag,
+    seenAtSince,
   }
 }
 
@@ -387,8 +419,8 @@ export function createGitHubSource(options: GitHubSourceOptions = {}): IssueSour
     let state = repoStates.get(key)
     if (!state) {
       state = {
-        issues: { since: defaultSince },
-        comments: { since: defaultSince },
+        issues: { since: defaultSince, seenAtSince: new Set<string>() },
+        comments: { since: defaultSince, seenAtSince: new Set<string>() },
         knownParkedIssues: new Set<number>(),
       }
       repoStates.set(key, state)
@@ -404,8 +436,16 @@ export function createGitHubSource(options: GitHubSourceOptions = {}): IssueSour
       const stateKey = normalizedRepo.toLowerCase()
       const repoState = getOrCreateRepoState(stateKey)
 
-      let nextIssuesCursor: EndpointCursor = { ...repoState.issues }
-      let nextCommentsCursor: EndpointCursor = { ...repoState.comments }
+      let nextIssuesCursor: EndpointCursor = {
+        since: repoState.issues.since,
+        etag: repoState.issues.etag,
+        seenAtSince: new Set<string>(repoState.issues.seenAtSince),
+      }
+      let nextCommentsCursor: EndpointCursor = {
+        since: repoState.comments.since,
+        etag: repoState.comments.etag,
+        seenAtSince: new Set<string>(repoState.comments.seenAtSince),
+      }
       const nextParkedIssues = new Set<number>(repoState.knownParkedIssues)
       const events: SourceEvent[] = []
 
@@ -438,6 +478,7 @@ export function createGitHubSource(options: GitHubSourceOptions = {}): IssueSour
 
       if (issuesResult.kind === 'ok') {
         const issueTimestamps: string[] = []
+        const issueBoundaryItems: BoundaryItem[] = []
         for (const rawItem of issuesResult.items) {
           if (!rawItem || typeof rawItem !== 'object') {
             continue
@@ -461,6 +502,12 @@ export function createGitHubSource(options: GitHubSourceOptions = {}): IssueSour
             continue
           }
 
+          const itemTimestamp = updatedAt ?? ''
+          const boundaryKey = `${item.number}:${itemTimestamp}`
+          if (updatedAt) {
+            issueBoundaryItems.push({ timestamp: updatedAt, key: boundaryKey })
+          }
+
           const labelNames = extractLabelNames(item.labels)
           const isParked = labelNames.has(PARKED_LABEL)
           if (isParked) {
@@ -469,22 +516,33 @@ export function createGitHubSource(options: GitHubSourceOptions = {}): IssueSour
             nextParkedIssues.delete(item.number)
           }
 
-          if (labelNames.has(TRIGGER_LABEL) && !isParked && !isBotAuthor(item.user)) {
-            const author = item.user!.login!.trim()
-            events.push({
-              type: 'issue-labelled',
-              label: TRIGGER_LABEL,
-              repo: normalizedRepo,
-              issue: item.number,
-              commentId: null,
-              author,
-              body: typeof item.body === 'string' ? item.body : '',
-              timestamp: updatedAt ?? now().toISOString(),
-            })
+          const author = extractHumanLogin(item.user)
+          if (labelNames.has(TRIGGER_LABEL) && !isParked && author !== null) {
+            const isBoundaryDuplicate =
+              updatedAt !== undefined &&
+              updatedAt === nextIssuesCursor.since &&
+              nextIssuesCursor.seenAtSince.has(boundaryKey)
+            if (!isBoundaryDuplicate) {
+              events.push({
+                type: 'issue-labelled',
+                label: TRIGGER_LABEL,
+                repo: normalizedRepo,
+                issue: item.number,
+                commentId: null,
+                author,
+                body: typeof item.body === 'string' ? item.body : '',
+                timestamp: updatedAt ?? now().toISOString(),
+              })
+            }
           }
         }
 
-        nextIssuesCursor = advanceCursor(nextIssuesCursor, issueTimestamps, issuesResult.etag)
+        nextIssuesCursor = advanceCursor(
+          nextIssuesCursor,
+          issueTimestamps,
+          issueBoundaryItems,
+          issuesResult.etag,
+        )
       }
 
       // Step 2: Poll /repos/{owner}/{repo}/issues/comments ONLY when parked issues exist
@@ -513,6 +571,7 @@ export function createGitHubSource(options: GitHubSourceOptions = {}): IssueSour
 
         if (commentsResult.kind === 'ok') {
           const commentTimestamps: string[] = []
+          const commentBoundaryItems: BoundaryItem[] = []
           for (const rawComment of commentsResult.items) {
             if (!rawComment || typeof rawComment !== 'object') {
               continue
@@ -524,9 +583,26 @@ export function createGitHubSource(options: GitHubSourceOptions = {}): IssueSour
               commentTimestamps.push(updatedAt)
             }
 
+            const hasValidCommentId =
+              (typeof comment.id === 'number' && Number.isFinite(comment.id)) ||
+              (typeof comment.id === 'string' && comment.id.trim().length > 0)
+            if (!hasValidCommentId) {
+              continue
+            }
+
+            const commentKey = String(comment.id)
+            if (updatedAt) {
+              commentBoundaryItems.push({ timestamp: updatedAt, key: commentKey })
+            }
+
             const issueUrl = typeof comment.issue_url === 'string' ? comment.issue_url : ''
             const issueNumber = extractIssueNumberFromUrl(issueUrl)
             if (issueNumber === null || !nextParkedIssues.has(issueNumber)) {
+              continue
+            }
+
+            const author = extractHumanLogin(comment.user)
+            if (author === null) {
               continue
             }
 
@@ -535,11 +611,14 @@ export function createGitHubSource(options: GitHubSourceOptions = {}): IssueSour
               continue
             }
 
-            if (comment.id === undefined || comment.id === null) {
+            if (
+              updatedAt !== undefined &&
+              updatedAt === nextCommentsCursor.since &&
+              nextCommentsCursor.seenAtSince.has(commentKey)
+            ) {
               continue
             }
 
-            const author = comment.user!.login!.trim()
             const timestamp =
               pickNonEmptyString(comment.created_at, comment.updated_at) ?? now().toISOString()
 
@@ -547,7 +626,7 @@ export function createGitHubSource(options: GitHubSourceOptions = {}): IssueSour
               type: 'comment-created',
               repo: normalizedRepo,
               issue: issueNumber,
-              commentId: String(comment.id),
+              commentId: commentKey,
               author,
               body,
               timestamp,
@@ -557,6 +636,7 @@ export function createGitHubSource(options: GitHubSourceOptions = {}): IssueSour
           nextCommentsCursor = advanceCursor(
             nextCommentsCursor,
             commentTimestamps,
+            commentBoundaryItems,
             commentsResult.etag,
           )
         }

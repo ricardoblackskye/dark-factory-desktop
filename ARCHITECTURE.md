@@ -110,12 +110,16 @@ GitHub, Linear, Jira, or ADO adapters to plug in without changing the watcher or
 
 `src/github-source.ts` implements `createGitHubSource` on top of that seam:
 
-- **Conditional polling:** tracks per-repo `since` timestamps and `ETag` values (`If-None-Match`
-  → `304 Not Modified`), and skips polling `/issues/comments` altogether whenever no watched issue
-  is currently parked with `needs-answer`.
+- **Conditional polling:** tracks per-repo `since` timestamps, `seenAtSince` inclusive-boundary
+  keys, and `ETag` values (`If-None-Match` → `304 Not Modified`), and skips polling
+  `/issues/comments` altogether whenever no watched issue is currently parked with `needs-answer`.
+- **Single-page scope (`#6`):** polls a single page (`per_page=100`) per endpoint; pagination via
+  `Link: rel="next"` for busy repos with >100 open issues is deferred to `#8`, and cross-restart
+  idempotency lives in `#7`.
 - **Bot & self-traffic filtering:** ignores pull requests returned by `/issues`, bot accounts
   (`type === 'Bot'` or `*[bot]`), Eve comments prefixed with `🤖 **Eve** (Dark Factory)`, and
   plan comments containing `<!-- dark-factory:plan -->`.
 - **Atomic cursor & backoff handling:** detects `403`/`429` rate limits via `Retry-After` and
   `X-RateLimit-Reset` / `X-RateLimit-Remaining`, returning `{ events: [], rateLimited: true, retryAfterMs }`
-  without advancing `since`, `ETag`, or the parked-issue set so no event is dropped across backoff.
+  without advancing `since`, `seenAtSince`, `ETag`, or the parked-issue set so no event is dropped
+  across backoff.
