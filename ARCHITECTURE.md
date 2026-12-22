@@ -3,7 +3,8 @@
 `dark-factory-desktop` is the local application that connects a local instance of the Dark Factory
 (`agent-eve`) with the remote issue boards. This document is **the plan the repository is built
 to**; the baseline (`#2`), the Electron app shell & tray skeleton (`#3`), the configuration model &
-OS keychain credentials (`#4`), and the Factory runner contract (`#5`) are implemented.
+OS keychain credentials (`#4`), the Factory runner contract (`#5`), and the GitHub source adapter
+(`#6`) are implemented.
 
 ## The boundary
 
@@ -23,7 +24,7 @@ The app decides nothing. It notices what a human did and asks the Factory to act
 | App shell (tray/daemon, single instance)         | #3    | implemented ([ADR 0001](docs/adr/0001-electron-tray-app.md)) |
 | Configuration + OS-keychain token                | #4    | implemented                                                  |
 | Factory contract — invoke the `agent-eve` runner | #5    | implemented                                                  |
-| GitHub source adapter                            | #6    | planned                                                      |
+| GitHub source adapter                            | #6    | implemented                                                  |
 | Local state store — idempotency on comment id    | #7    | planned                                                      |
 | Watcher core — polling scheduler, backoff        | #8    | planned                                                      |
 | Tray UI + notifications                          | #9    | planned                                                      |
@@ -57,6 +58,10 @@ agent-eve (classifies approval / revision, runs the step, writes the ledger)
 - `src/github-auth.ts` — GitHub token verification against `GET /user` (`verifyGitHubToken`)
 - `src/setup.ts` — injectable setup & verification flow (`runSetup`)
 - `src/setup-cli.ts` — thin CLI entry point for `npm run setup` and `npm run setup -- --verify`
+- `src/source.ts` — board-agnostic `IssueSource` interface, `SourceEvent` (`issue-labelled` and
+  `comment-created`), and `PollResult` seam for GitHub/Linear/Jira adapters
+- `src/github-source.ts` — `createGitHubSource` polling adapter (`since` + `If-None-Match` →
+  `304`, PR/bot/Eve/plan filtering, atomic cursor commit on `403`/`429` rate-limit backoff)
 - `src/factory-runner.ts` — local `agent-eve` runner adapter (`createFactoryRunner`,
   `validateAgentEvePath`, `buildFactoryArgs`, `resolveSpawnCommand`, `buildRunLogPath`, per-reply
   `0600` answer file, redacted run logs, per-`repo#issue` concurrency guard)
@@ -96,3 +101,25 @@ file-based vs. sandbox/hosted store configuration, so the desktop shell never du
 store or sandbox settings. Note: `dark-factory-desktop` passes `--answer-file <path>` cleanly per
 the contract; the one-line passthrough in `agent-eve`'s `scripts/dark-factory-local-run.ts` to
 forward `--answer-file` to the underlying runner is a known gap tracked separately in the epic.
+
+### Source adapter
+
+`src/source.ts` defines the board-agnostic `IssueSource` seam (`SourceEvent` union of
+`issue-labelled` and `comment-created`, `PollResult`, and `IssueSource.poll(repo)`), allowing
+GitHub, Linear, Jira, or ADO adapters to plug in without changing the watcher or runner.
+
+`src/github-source.ts` implements `createGitHubSource` on top of that seam:
+
+- **Conditional polling:** tracks per-repo `since` timestamps, `seenAtSince` inclusive-boundary
+  keys, and `ETag` values (`If-None-Match` → `304 Not Modified`), and skips polling
+  `/issues/comments` altogether whenever no watched issue is currently parked with `needs-answer`.
+- **Single-page scope (`#6`):** polls a single page (`per_page=100`) per endpoint; pagination via
+  `Link: rel="next"` for busy repos with >100 open issues is deferred to `#8`, and cross-restart
+  idempotency lives in `#7`.
+- **Bot & self-traffic filtering:** ignores pull requests returned by `/issues`, bot accounts
+  (`type === 'Bot'` or `*[bot]`), Eve comments prefixed with `🤖 **Eve** (Dark Factory)`, and
+  plan comments containing `<!-- dark-factory:plan -->`.
+- **Atomic cursor & backoff handling:** detects `403`/`429` rate limits via `Retry-After` and
+  `X-RateLimit-Reset` / `X-RateLimit-Remaining`, returning `{ events: [], rateLimited: true, retryAfterMs }`
+  without advancing `since`, `seenAtSince`, `ETag`, or the parked-issue set so no event is dropped
+  across backoff.
