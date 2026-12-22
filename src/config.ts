@@ -17,6 +17,7 @@ const ALLOWED_KEYS = new Set([
   'factoryCommand',
   'workspaceRoot',
   'allowRemoteStore',
+  'statePath',
 ])
 
 const FORBIDDEN_SECRET_KEYS = new Set(
@@ -44,6 +45,7 @@ export interface AppConfig {
   factoryCommand: string[]
   workspaceRoot?: string
   allowRemoteStore?: boolean
+  statePath?: string
 }
 
 export interface ResolveConfigPathOptions {
@@ -224,12 +226,16 @@ function validateFactoryCommand(value: unknown, issues: string[]): string[] {
   return normalized
 }
 
-function validateWorkspaceRoot(value: unknown, issues: string[]): string | undefined {
+function validateOptionalNonEmptyString(
+  fieldName: string,
+  value: unknown,
+  issues: string[],
+): string | undefined {
   if (value === undefined) {
     return undefined
   }
   if (typeof value !== 'string' || value.trim().length === 0) {
-    issues.push('Field "workspaceRoot" must be a non-empty string when provided.')
+    issues.push(`Field "${fieldName}" must be a non-empty string when provided.`)
     return undefined
   }
 
@@ -274,8 +280,13 @@ export function validateConfig(raw: unknown, configPath?: string): AppConfig {
   const allowedUsers = validateAllowedUsers(record.allowedUsers, issues)
   const pollIntervalSeconds = validatePollIntervalSeconds(record.pollIntervalSeconds, issues)
   const factoryCommand = validateFactoryCommand(record.factoryCommand, issues)
-  const workspaceRoot = validateWorkspaceRoot(record.workspaceRoot, issues)
+  const workspaceRoot = validateOptionalNonEmptyString(
+    'workspaceRoot',
+    record.workspaceRoot,
+    issues,
+  )
   const allowRemoteStore = validateAllowRemoteStore(record.allowRemoteStore, issues)
+  const statePath = validateOptionalNonEmptyString('statePath', record.statePath, issues)
 
   if (issues.length > 0) {
     throw new ConfigError(issues, configPath)
@@ -289,6 +300,7 @@ export function validateConfig(raw: unknown, configPath?: string): AppConfig {
     factoryCommand,
     ...(workspaceRoot !== undefined ? { workspaceRoot } : {}),
     ...(allowRemoteStore !== undefined ? { allowRemoteStore } : {}),
+    ...(statePath !== undefined ? { statePath } : {}),
   }
 }
 
