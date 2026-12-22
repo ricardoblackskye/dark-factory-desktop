@@ -45,5 +45,6 @@ TYPESCRIPT_ES_CLI_EXECUTABLE:
 
 # Provide a root directory so lychee can resolve root-relative links.
 SPELL_LYCHEE_ARGUMENTS: --root-dir .
-# The lockfile carries third-party funding links that are not project docs.
-SPELL_LYCHEE_FILTER_REGEX_EXCLUDE: '(package-lock\.json)'
+# The lockfile carries third-party funding links and test fixtures contain synthetic API URLs,
+# neither of which are project docs links.
+SPELL_LYCHEE_FILTER_REGEX_EXCLUDE: '(package-lock\.json|tests/fixtures/)'
