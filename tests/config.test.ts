@@ -150,10 +150,20 @@ describe('validateConfig', () => {
     })
   })
 
-  it('omits optional workspaceRoot and allowRemoteStore on 5-field config', () => {
+  it('omits optional workspaceRoot, allowRemoteStore, and statePath on 5-field config', () => {
     const cfg = validateConfig(makeValidRawConfig())
     expect('workspaceRoot' in cfg).toBe(false)
     expect('allowRemoteStore' in cfg).toBe(false)
+    expect('statePath' in cfg).toBe(false)
+  })
+
+  it('validates and trims optional statePath', () => {
+    const cfg = validateConfig(
+      makeValidRawConfig({
+        statePath: '  /var/lib/dark-factory-desktop/state.json  ',
+      }),
+    )
+    expect(cfg.statePath).toBe('/var/lib/dark-factory-desktop/state.json')
   })
 
   it('validates and trims optional workspaceRoot and accepts boolean allowRemoteStore', () => {
@@ -336,13 +346,22 @@ describe('validateConfig', () => {
     })
   })
 
+  describe('statePath validation', () => {
+    it.each(['', '   ', 123, null])('rejects invalid statePath: %s', (badStatePath) => {
+      const error = catchConfigError(() =>
+        validateConfig(makeValidRawConfig({ statePath: badStatePath })),
+      )
+      expect(error.issues).toEqual(['Field "statePath" must be a non-empty string when provided.'])
+    })
+  })
+
   describe('unknown and plaintext token keys', () => {
     it('rejects unknown keys with allowed fields list', () => {
       const error = catchConfigError(() =>
         validateConfig(makeValidRawConfig({ extraOption: true })),
       )
       expect(error.issues).toEqual([
-        'Unknown field "extraOption". Allowed fields: watchedRepos, agentEvePath, allowedUsers, pollIntervalSeconds, factoryCommand, workspaceRoot, allowRemoteStore.',
+        'Unknown field "extraOption". Allowed fields: watchedRepos, agentEvePath, allowedUsers, pollIntervalSeconds, factoryCommand, workspaceRoot, allowRemoteStore, statePath.',
       ])
     })
 

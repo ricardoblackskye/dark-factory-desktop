@@ -16,8 +16,9 @@ alternative — no manual CLI re-run and no inbound tunnel.
 ## Status
 
 **In progress** — the repository baseline (#2), the Electron app shell & tray skeleton (#3), the
-configuration model & OS keychain credentials (#4), the Factory runner contract (#5), and the
-GitHub source adapter (#6) are in place. The watcher and remaining components are tracked in epic
+configuration model & OS keychain credentials (#4), the Factory runner contract (#5), the GitHub
+source adapter (#6), and the local state store (#7) are in place. The watcher and remaining
+components are tracked in epic
 [#1](https://github.com/ricardoblackskye/dark-factory-desktop/issues/1).
 
 ## Requirements
@@ -66,7 +67,7 @@ app-config directory (or from `DFD_CONFIG_PATH` when set):
 - **Linux:** `$XDG_CONFIG_HOME/dark-factory-desktop/dark-factory-desktop.config.json` (falls back
   to `~/.config/dark-factory-desktop/dark-factory-desktop.config.json`)
 
-The five core fields are required and strictly validated, and two optional fields are supported
+The five core fields are required and strictly validated, and three optional fields are supported
 (existing 5-field configs remain valid):
 
 ```json
@@ -77,7 +78,8 @@ The five core fields are required and strictly validated, and two optional field
   "pollIntervalSeconds": 30,
   "factoryCommand": ["npm", "run", "df:local-run", "--"],
   "workspaceRoot": "/path/to/workspaces",
-  "allowRemoteStore": false
+  "allowRemoteStore": false,
+  "statePath": "/path/to/dark-factory-desktop.state.json"
 }
 ```
 
@@ -88,6 +90,8 @@ The five core fields are required and strictly validated, and two optional field
 - `factoryCommand`: non-empty `string[]` argv array used to invoke the local Factory runner.
 - `workspaceRoot` _(optional)_: non-empty path forwarded as `--workspace-root <path>`.
 - `allowRemoteStore` _(optional)_: boolean; when `true`, forwards `--allow-remote-store`.
+- `statePath` _(optional)_: non-empty path overriding the default `dark-factory-desktop.state.json`
+  location.
 
 Plaintext token or secret keys (such as `githubToken`, `token`, `pat`, or `secret`) in
 `dark-factory-desktop.config.json` are explicitly refused.
@@ -138,6 +142,27 @@ logs only the authenticated GitHub login.
 - **Store & sandbox settings:** local file-based vs. sandbox/hosted store configuration remains in
   `agent-eve`'s `.env.local` (never duplicated in `dark-factory-desktop` config).
 
+## Local state store
+
+`src/state-store.ts` persists handled events locally so restarts or re-delivered replies never
+invoke the Factory runner twice:
+
+- **Default paths & overrides:** stored as `dark-factory-desktop.state.json` in the OS app-data
+  directory (`%APPDATA%\dark-factory-desktop\dark-factory-desktop.state.json` on Windows,
+  `~/Library/Application Support/dark-factory-desktop/dark-factory-desktop.state.json` on macOS,
+  `$XDG_DATA_HOME/dark-factory-desktop/dark-factory-desktop.state.json` or
+  `~/.local/share/dark-factory-desktop/dark-factory-desktop.state.json` on Linux), overridable via
+  `statePath` in config or `DFD_STATE_PATH`.
+- **Per-issue persistence:** keyed by `repo#issue`, recording `lastHandledCommentId`, a bounded
+  `handledCommentIds` history (up to 200 recent comment IDs), and `lastHandledStartTimestamp` for
+  `issue-labelled` runs.
+- **Atomic writes & corrupt-file refusal:** writes go to a temp file, `fsync`, and rename
+  atomically (`0600` on POSIX). Missing files initialize cleanly, while unreadable, invalid JSON, or
+  malformed state files throw `StateStoreError` instead of silently resetting.
+- **Mark-on-invoke & startup logging:** `dispatchEventIdempotently` records the event before
+  invoking the runner (`agent-eve`'s ledger remains the backstop), and the resolved state path is
+  logged at startup.
+
 ## Environment variables
 
 See [`.env.example`](.env.example).
@@ -145,6 +170,7 @@ See [`.env.example`](.env.example).
 | Variable           | Description                                                                                                           |
 | :----------------- | :-------------------------------------------------------------------------------------------------------------------- |
 | `DFD_CONFIG_PATH`  | Optional override for the path to `dark-factory-desktop.config.json` (defaults to the OS app-config directory).       |
+| `DFD_STATE_PATH`   | Optional override for the path to `dark-factory-desktop.state.json` (defaults to the OS app-data directory).          |
 | `DFD_GITHUB_TOKEN` | Optional GitHub PAT for non-interactive `npm run setup` (verified against `GET /user` and stored in the OS keychain). |
 
 ## Start at login

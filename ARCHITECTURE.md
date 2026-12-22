@@ -3,8 +3,8 @@
 `dark-factory-desktop` is the local application that connects a local instance of the Dark Factory
 (`agent-eve`) with the remote issue boards. This document is **the plan the repository is built
 to**; the baseline (`#2`), the Electron app shell & tray skeleton (`#3`), the configuration model &
-OS keychain credentials (`#4`), the Factory runner contract (`#5`), and the GitHub source adapter
-(`#6`) are implemented.
+OS keychain credentials (`#4`), the Factory runner contract (`#5`), the GitHub source adapter (`#6`),
+and the local state store (`#7`) are implemented.
 
 ## The boundary
 
@@ -25,7 +25,7 @@ The app decides nothing. It notices what a human did and asks the Factory to act
 | Configuration + OS-keychain token                | #4    | implemented                                                  |
 | Factory contract — invoke the `agent-eve` runner | #5    | implemented                                                  |
 | GitHub source adapter                            | #6    | implemented                                                  |
-| Local state store — idempotency on comment id    | #7    | planned                                                      |
+| Local state store — idempotency on comment id    | #7    | implemented                                                  |
 | Watcher core — polling scheduler, backoff        | #8    | planned                                                      |
 | Tray UI + notifications                          | #9    | planned                                                      |
 | Test suite — fixtures, fake GitHub, end-to-end   | #10   | planned                                                      |
@@ -62,6 +62,8 @@ agent-eve (classifies approval / revision, runs the step, writes the ledger)
   `comment-created`), and `PollResult` seam for GitHub/Linear/Jira adapters
 - `src/github-source.ts` — `createGitHubSource` polling adapter (`since` + `If-None-Match` →
   `304`, PR/bot/Eve/plan filtering, atomic cursor commit on `403`/`429` rate-limit backoff)
+- `src/state-store.ts` — local state store (`resolveStatePath`, `createStateStore`,
+  `dispatchEventIdempotently`, `StateStoreError`)
 - `src/factory-runner.ts` — local `agent-eve` runner adapter (`createFactoryRunner`,
   `validateAgentEvePath`, `buildFactoryArgs`, `resolveSpawnCommand`, `buildRunLogPath`, per-reply
   `0600` answer file, redacted run logs, per-`repo#issue` concurrency guard)
@@ -123,3 +125,19 @@ GitHub, Linear, Jira, or ADO adapters to plug in without changing the watcher or
   `X-RateLimit-Reset` / `X-RateLimit-Remaining`, returning `{ events: [], rateLimited: true, retryAfterMs }`
   without advancing `since`, `seenAtSince`, `ETag`, or the parked-issue set so no event is dropped
   across backoff.
+
+### Local state store
+
+`src/state-store.ts` persists per-`repo#issue` event state (`lastHandledCommentId`, bounded
+`handledCommentIds`, and `lastHandledStartTimestamp`) in `dark-factory-desktop.state.json` under
+the OS app-data directory (overridable via `statePath` or `DFD_STATE_PATH`):
+
+- **Atomic persistence:** updates write to a sibling temp file, `fsync`, and rename atomically
+  (`0600` permissions on POSIX) so crashes never leave a half-written state file.
+- **Corrupt-file refusal:** unreadable, invalid JSON, wrong-version, or malformed state files raise
+  `StateStoreError` instead of silently resetting state.
+- **Mark-on-invoke idempotency:** `dispatchEventIdempotently` checks `hasHandled` and calls
+  `markHandled` before invoking the runner, preventing duplicate local spawns while keeping
+  `agent-eve`'s ledger as the authoritative backstop.
+- **Startup path logging:** the resolved state store path is logged on store creation and at main
+  process startup.
