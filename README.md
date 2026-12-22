@@ -16,8 +16,8 @@ alternative — no manual CLI re-run and no inbound tunnel.
 ## Status
 
 **In progress** — the repository baseline (#2), the Electron app shell & tray skeleton (#3), the
-configuration model & OS keychain credentials (#4), and the Factory runner contract (#5) are in
-place. The watcher and remaining components are tracked in epic
+configuration model & OS keychain credentials (#4), the Factory runner contract (#5), and the
+GitHub source adapter (#6) are in place. The watcher and remaining components are tracked in epic
 [#1](https://github.com/ricardoblackskye/dark-factory-desktop/issues/1).
 
 ## Requirements
@@ -105,6 +105,21 @@ npm run setup -- --verify  # verify the token currently stored in the OS keychai
 
 `npm run setup` verifies the token against `GET https://api.github.com/user` before saving it and
 logs only the authenticated GitHub login.
+
+## GitHub source adapter
+
+`src/source.ts` defines the board-agnostic `IssueSource` interface (`poll(repo)` returning
+`PollResult`), and `src/github-source.ts` implements `createGitHubSource`:
+
+- **Events:** emits `issue-labelled` for open issues carrying `dark-factory` (and not parked with
+  `needs-answer`), and `comment-created` only for comments on parked `needs-answer` issues.
+- **Conditional requests:** sends `since` and `If-None-Match` headers (`304 Not Modified` produces no
+  events) and skips `/issues/comments` completely when no issue is parked.
+- **Filtering:** drops pull requests, bot authors (`type === 'Bot'`, `*[bot]`), Eve replies
+  (`🤖 **Eve** (Dark Factory)`), and plan comments (`<!-- dark-factory:plan -->`).
+- **Rate-limit backoff:** recognizes `403`/`429` responses via `Retry-After` / `X-RateLimit-Reset`
+  and returns `{ events: [], rateLimited: true, retryAfterMs }` without advancing cursors so no
+  events are lost.
 
 ## Factory runner
 
