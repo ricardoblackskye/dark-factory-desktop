@@ -11,6 +11,7 @@ import {
 } from 'electron'
 
 import { APP_VERSION, describeApp } from './index.js'
+import { createSafeLogger } from './logger.js'
 import {
   buildLoginItemQuery,
   buildLoginItemSettings,
@@ -20,6 +21,7 @@ import {
   renderSettingsHtml,
   type TrayMenuItemDescriptor,
 } from './shell.js'
+import { resolveStatePath } from './state-store.js'
 
 const { smoke } = parseSmokeFlags(process.argv)
 
@@ -216,6 +218,9 @@ if (!gotLock) {
       tray = new Tray(icon)
       tray.setToolTip(describeApp())
       refreshTrayMenu()
+
+      const logger = createSafeLogger()
+      logger.info(`State store path: ${resolveStatePath()}`)
 
       if (smoke) {
         console.log(`SMOKE_READY ${describeApp()}`)
