@@ -1,5 +1,9 @@
-import { describe, expect, it } from 'vitest'
+import { readFileSync } from 'node:fs'
+import path from 'node:path'
+import { fileURLToPath } from 'node:url'
+import { describe, expect, it, vi } from 'vitest'
 import {
+  createGitHubSource,
   DEFAULT_RATE_LIMIT_BACKOFF_MS,
   EVE_COMMENT_PREFIX,
   extractIssueNumberFromUrl,
@@ -12,6 +16,32 @@ import {
   PLAN_MARKER,
   TRIGGER_LABEL,
 } from '../src/github-source.js'
+import { APP_VERSION } from '../src/index.js'
+import type { IssueSource } from '../src/source.js'
+
+const FIXTURES_DIR = path.resolve(
+  path.dirname(fileURLToPath(import.meta.url)),
+  'fixtures',
+  'github',
+)
+
+function loadFixtureRaw(filename: string): string {
+  return readFileSync(path.join(FIXTURES_DIR, filename), 'utf8')
+}
+
+function jsonResponse(
+  body: unknown,
+  init: { status?: number; headers?: Record<string, string> } = {},
+): Response {
+  const payload = typeof body === 'string' ? body : JSON.stringify(body)
+  return new Response(payload, {
+    status: init.status ?? 200,
+    headers: {
+      'content-type': 'application/json',
+      ...init.headers,
+    },
+  })
+}
 
 describe('github-source constants and error', () => {
   it('exports the expected label, comment marker, and backoff constants', () => {
@@ -290,5 +320,436 @@ describe('extractIssueNumberFromUrl', () => {
       ),
     ).toBeNull()
     expect(extractIssueNumberFromUrl('')).toBeNull()
+  })
+})
+
+describe('createGitHubSource', () => {
+  it('exposes name "github" and emits only human non-parked issue-labelled events from issues-labelled.json', async () => {
+    const issuesFixture = loadFixtureRaw('issues-labelled.json')
+    const fetchMock = vi.fn<typeof fetch>(async (input) => {
+      const url = String(input)
+      if (url.includes('/issues/comments')) {
+        return jsonResponse([])
+      }
+      if (url.includes('/issues?')) {
+        return jsonResponse(issuesFixture, { headers: { etag: '"issues-etag-1"' } })
+      }
+      throw new Error(`Unexpected URL: ${url}`)
+    })
+
+    const source = createGitHubSource({ fetchImpl: fetchMock })
+    expect(source.name).toBe('github')
+
+    const result = await source.poll('acme/widget')
+    expect(result.rateLimited).toBeUndefined()
+    expect(result.events).toEqual([
+      {
+        type: 'issue-labelled',
+        label: 'dark-factory',
+        repo: 'acme/widget',
+        issue: 42,
+        commentId: null,
+        author: 'alice',
+        body: 'Please add a command to export widget settings as JSON.',
+        timestamp: '2026-12-22T10:00:00Z',
+      },
+    ])
+  })
+
+  it('emits only human comment-created events on parked issues from issues-parked.json + comments-human-and-bot.json', async () => {
+    const parkedFixture = loadFixtureRaw('issues-parked.json')
+    const commentsFixture = loadFixtureRaw('comments-human-and-bot.json')
+    const fetchMock = vi.fn<typeof fetch>(async (input) => {
+      const url = String(input)
+      if (url.includes('/issues/comments')) {
+        return jsonResponse(commentsFixture, { headers: { etag: '"comments-etag-1"' } })
+      }
+      if (url.includes('/issues?')) {
+        return jsonResponse(parkedFixture, { headers: { etag: '"parked-etag-1"' } })
+      }
+      throw new Error(`Unexpected URL: ${url}`)
+    })
+
+    const source = createGitHubSource({ fetchImpl: fetchMock })
+    const result = await source.poll('acme/widget')
+
+    expect(result.events).toEqual([
+      {
+        type: 'comment-created',
+        repo: 'acme/widget',
+        issue: 44,
+        commentId: '9001',
+        author: 'alice',
+        body: 'Approved — please proceed with the plan.',
+        timestamp: '2026-12-22T10:10:00Z',
+      },
+    ])
+  })
+
+  it('skips /issues/comments when no parked issues exist, sends required headers, advances since, caches etag, and handles 304', async () => {
+    const token = ['ghp', 'SyntheticHeaderToken0001'].join('_')
+    const singleIssue = [
+      {
+        id: 10042,
+        number: 42,
+        state: 'open',
+        title: 'Export widget',
+        body: null,
+        user: { login: 'alice', type: 'User' },
+        labels: [' DARK-FACTORY '],
+        created_at: '2026-12-22T09:55:00Z',
+        updated_at: '2026-12-22T10:00:00Z',
+      },
+    ]
+
+    const calls: Array<{ url: string; headers: Headers }> = []
+    let callIndex = 0
+    const fetchMock = vi.fn<typeof fetch>(async (input, init) => {
+      const url = String(input)
+      const headers = new Headers(init?.headers)
+      calls.push({ url, headers })
+      callIndex += 1
+
+      if (callIndex === 1) {
+        return jsonResponse(singleIssue, { headers: { etag: '"etag-poll-1"' } })
+      }
+      if (callIndex === 2) {
+        return jsonResponse([], { headers: { etag: '"etag-poll-2"' } })
+      }
+      if (callIndex === 3) {
+        return new Response(null, { status: 304 })
+      }
+      throw new Error(`Unexpected call #${callIndex}: ${url}`)
+    })
+
+    const source = createGitHubSource({
+      token,
+      fetchImpl: fetchMock,
+      apiBaseUrl: 'https://github.example.test/api/v3/',
+      initialSince: '2026-12-22T09:00:00Z',
+    })
+
+    // Poll 1: receives issue #42 (not parked) -> skips /issues/comments, advances since, clears etag
+    const poll1 = await source.poll('acme/widget')
+    expect(poll1.events).toHaveLength(1)
+    expect(poll1.events[0]?.body).toBe('')
+    expect(calls).toHaveLength(1)
+    expect(calls[0]?.url).toBe(
+      'https://github.example.test/api/v3/repos/acme/widget/issues?state=open&sort=updated&direction=asc&per_page=100&since=2026-12-22T09%3A00%3A00Z',
+    )
+    expect(calls[0]?.headers.get('accept')).toBe('application/vnd.github+json')
+    expect(calls[0]?.headers.get('user-agent')).toBe(`dark-factory-desktop/${APP_VERSION}`)
+    expect(calls[0]?.headers.get('x-github-api-version')).toBe('2022-11-28')
+    expect(calls[0]?.headers.get('authorization')).toBe(`Bearer ${token}`)
+    expect(calls[0]?.headers.get('if-none-match')).toBeNull()
+
+    // Poll 2: since advanced to 2026-12-22T10:00:00Z, no If-None-Match (cleared when since changed);
+    // returns [] -> since unchanged -> caches etag-poll-2
+    const poll2 = await source.poll('acme/widget')
+    expect(poll2.events).toEqual([])
+    expect(calls).toHaveLength(2)
+    expect(calls[1]?.url).toContain('since=2026-12-22T10%3A00%3A00Z')
+    expect(calls[1]?.headers.get('if-none-match')).toBeNull()
+
+    // Poll 3: sends If-None-Match: "etag-poll-2" and receives 304 Not Modified
+    const poll3 = await source.poll('acme/widget')
+    expect(poll3).toEqual({ events: [] })
+    expect(calls).toHaveLength(3)
+    expect(calls[2]?.headers.get('if-none-match')).toBe('"etag-poll-2"')
+  })
+
+  it('continues polling /issues/comments when /issues returns 304 if parked issues are known, and stops when no longer parked', async () => {
+    const parkedFixture = loadFixtureRaw('issues-parked.json')
+    const commentsFixture = loadFixtureRaw('comments-human-and-bot.json')
+    const resumedIssue = [
+      {
+        id: 10044,
+        number: 44,
+        state: 'open',
+        title: 'Clarify export schema',
+        body: 'Resumed after answer.',
+        user: { login: 'alice', type: 'User' },
+        labels: [{ name: 'dark-factory' }],
+        created_at: '2026-12-22T09:57:00Z',
+        updated_at: '2026-12-22T10:20:00Z',
+      },
+    ]
+
+    let pollStep = 0
+    const urls: string[] = []
+    const fetchMock = vi.fn<typeof fetch>(async (input) => {
+      const url = String(input)
+      urls.push(url)
+
+      if (url.includes('/issues/comments')) {
+        if (pollStep === 1) {
+          return jsonResponse([], { headers: { etag: '"c-etag-1"' } })
+        }
+        if (pollStep === 2) {
+          return jsonResponse(commentsFixture, { headers: { etag: '"c-etag-2"' } })
+        }
+        throw new Error(`Unexpected comments call at step ${pollStep}`)
+      }
+
+      if (pollStep === 1) {
+        return jsonResponse(parkedFixture, { headers: { etag: '"i-etag-1"' } })
+      }
+      if (pollStep === 2) {
+        return new Response(null, { status: 304 })
+      }
+      if (pollStep === 3) {
+        return jsonResponse(resumedIssue, { headers: { etag: '"i-etag-3"' } })
+      }
+      throw new Error(`Unexpected issues call at step ${pollStep}`)
+    })
+
+    const source = createGitHubSource({ fetchImpl: fetchMock })
+
+    // Step 1: discovers parked #44; comments returns []
+    pollStep = 1
+    const r1 = await source.poll('acme/widget')
+    expect(r1.events).toEqual([])
+    expect(urls).toHaveLength(2)
+
+    // Step 2: /issues returns 304, but #44 is still known parked so /issues/comments IS polled
+    pollStep = 2
+    const r2 = await source.poll('acme/widget')
+    expect(r2.events).toHaveLength(1)
+    expect(r2.events[0]?.type).toBe('comment-created')
+    expect(r2.events[0]?.commentId).toBe('9001')
+    expect(urls).toHaveLength(4)
+
+    // Step 3: #44 loses needs-answer label -> /issues/comments is NOT polled
+    pollStep = 3
+    const r3 = await source.poll('acme/widget')
+    expect(r3.events).toHaveLength(1)
+    expect(r3.events[0]?.type).toBe('issue-labelled')
+    expect(r3.events[0]?.issue).toBe(44)
+    expect(urls).toHaveLength(5)
+  })
+
+  it('handles 403 rate limit (rate-limit-403.json) without advancing cursor so subsequent retry emits the event', async () => {
+    const rateLimitFixture = loadFixtureRaw('rate-limit-403.json')
+    const issuesFixture = loadFixtureRaw('issues-labelled.json')
+    const fixedNow = new Date('2026-12-22T10:00:00.000Z')
+    const resetEpoch = Math.floor(fixedNow.getTime() / 1_000) + 120
+
+    let attempt = 0
+    const issueUrls: string[] = []
+    const fetchMock = vi.fn<typeof fetch>(async (input) => {
+      const url = String(input)
+      if (url.includes('/issues/comments')) {
+        return jsonResponse([])
+      }
+      issueUrls.push(url)
+      attempt += 1
+      if (attempt === 1) {
+        return jsonResponse(rateLimitFixture, {
+          status: 403,
+          headers: {
+            'x-ratelimit-remaining': '0',
+            'x-ratelimit-reset': String(resetEpoch),
+          },
+        })
+      }
+      return jsonResponse(issuesFixture)
+    })
+
+    const source = createGitHubSource({
+      fetchImpl: fetchMock,
+      now: () => fixedNow,
+    })
+
+    const limited = await source.poll('acme/widget')
+    expect(limited).toEqual({
+      events: [],
+      rateLimited: true,
+      retryAfterMs: 120_000,
+    })
+
+    const retried = await source.poll('acme/widget')
+    expect(retried.rateLimited).toBeUndefined()
+    expect(retried.events).toHaveLength(1)
+    expect(retried.events[0]?.issue).toBe(42)
+    expect(issueUrls[0]).toBe(issueUrls[1])
+    expect(issueUrls[1]).not.toContain('since=')
+  })
+
+  it('preserves both cursors atomically when /issues returns 200 and /issues/comments returns 429', async () => {
+    const parkedFixture = loadFixtureRaw('issues-parked.json')
+    const commentsFixture = loadFixtureRaw('comments-human-and-bot.json')
+    const fixedNow = new Date('2026-12-22T10:00:00.000Z')
+
+    let commentsAttempt = 0
+    const issueUrls: string[] = []
+    const commentUrls: string[] = []
+    const fetchMock = vi.fn<typeof fetch>(async (input) => {
+      const url = String(input)
+      if (url.includes('/issues/comments')) {
+        commentUrls.push(url)
+        commentsAttempt += 1
+        if (commentsAttempt === 1) {
+          return jsonResponse(
+            { message: 'Too many requests' },
+            { status: 429, headers: { 'retry-after': '45' } },
+          )
+        }
+        return jsonResponse(commentsFixture)
+      }
+      issueUrls.push(url)
+      return jsonResponse(parkedFixture, { headers: { etag: '"parked-etag"' } })
+    })
+
+    const source = createGitHubSource({
+      fetchImpl: fetchMock,
+      now: () => fixedNow,
+    })
+
+    // First poll: /issues succeeds (200), /issues/comments rate-limits (429)
+    const first = await source.poll('acme/widget')
+    expect(first).toEqual({
+      events: [],
+      rateLimited: true,
+      retryAfterMs: 45_000,
+    })
+
+    // Retry poll: neither issues nor comments cursor was mutated, so the comment event is not lost
+    const retry = await source.poll('acme/widget')
+    expect(retry.rateLimited).toBeUndefined()
+    expect(retry.events).toHaveLength(1)
+    expect(retry.events[0]?.type).toBe('comment-created')
+    expect(retry.events[0]?.commentId).toBe('9001')
+    expect(issueUrls[0]).toBe(issueUrls[1])
+    expect(commentUrls[0]).toBe(commentUrls[1])
+  })
+
+  it('throws redacted GitHubSourceError on permission 403, 500, invalid JSON, non-array JSON, and network errors', async () => {
+    const secretToken = ['ghp', 'SyntheticLeakCanary9999'].join('_')
+
+    // 1. Permission 403 (positive X-RateLimit-Remaining, no rate-limit text)
+    const perm403Source = createGitHubSource({
+      token: secretToken,
+      fetchImpl: vi.fn<typeof fetch>(async () =>
+        jsonResponse(
+          { message: `Forbidden for token ${secretToken}` },
+          {
+            status: 403,
+            headers: { 'x-ratelimit-remaining': '4999' },
+          },
+        ),
+      ),
+    })
+    await expect(perm403Source.poll('acme/widget')).rejects.toSatisfy((err: unknown) => {
+      expect(err).toBeInstanceOf(GitHubSourceError)
+      const gErr = err as GitHubSourceError
+      expect(gErr.status).toBe(403)
+      expect(gErr.message).not.toContain(secretToken)
+      expect(gErr.message).toContain('[REDACTED]')
+      return true
+    })
+
+    // 2. HTTP 500
+    const server500Source = createGitHubSource({
+      token: secretToken,
+      fetchImpl: vi.fn<typeof fetch>(
+        async () => new Response(`Internal error with ${secretToken}`, { status: 500 }),
+      ),
+    })
+    await expect(server500Source.poll('acme/widget')).rejects.toSatisfy((err: unknown) => {
+      expect(err).toBeInstanceOf(GitHubSourceError)
+      const gErr = err as GitHubSourceError
+      expect(gErr.status).toBe(500)
+      expect(gErr.message).not.toContain(secretToken)
+      return true
+    })
+
+    // 3. Invalid JSON
+    const invalidJsonSource = createGitHubSource({
+      token: secretToken,
+      fetchImpl: vi.fn<typeof fetch>(
+        async () => new Response(`not-json-${secretToken}`, { status: 200 }),
+      ),
+    })
+    await expect(invalidJsonSource.poll('acme/widget')).rejects.toSatisfy((err: unknown) => {
+      expect(err).toBeInstanceOf(GitHubSourceError)
+      const gErr = err as GitHubSourceError
+      expect(gErr.status).toBe(200)
+      expect(gErr.message).not.toContain(secretToken)
+      return true
+    })
+
+    // 4. Non-array JSON
+    const nonArraySource = createGitHubSource({
+      token: secretToken,
+      fetchImpl: vi.fn<typeof fetch>(async () => jsonResponse({ notAnArray: true })),
+    })
+    await expect(nonArraySource.poll('acme/widget')).rejects.toBeInstanceOf(GitHubSourceError)
+
+    // 5. Network error
+    const networkSource = createGitHubSource({
+      token: secretToken,
+      fetchImpl: vi.fn<typeof fetch>(async () => {
+        throw new Error(`ECONNREFUSED using ${secretToken}`)
+      }),
+    })
+    await expect(networkSource.poll('acme/widget')).rejects.toSatisfy((err: unknown) => {
+      expect(err).toBeInstanceOf(GitHubSourceError)
+      const gErr = err as GitHubSourceError
+      expect(gErr.status).toBeUndefined()
+      expect(gErr.message).not.toContain(secretToken)
+      expect(gErr.message).toContain('[REDACTED]')
+      return true
+    })
+  })
+
+  it('rejects invalid repo strings with GitHubSourceError without calling fetch', async () => {
+    const fetchMock = vi.fn<typeof fetch>()
+    const source = createGitHubSource({ fetchImpl: fetchMock })
+
+    for (const badRepo of ['', 'no-slash', '../evil', 'acme/..', 'acme/.', 'a/b/c', '/widget']) {
+      await expect(source.poll(badRepo)).rejects.toBeInstanceOf(GitHubSourceError)
+    }
+
+    expect(fetchMock).not.toHaveBeenCalled()
+  })
+
+  it('satisfies the board-agnostic IssueSource seam identically to a stub Linear source', async () => {
+    async function collectIssues(source: IssueSource, repo: string): Promise<number[]> {
+      const result = await source.poll(repo)
+      return result.events.map((event) => event.issue)
+    }
+
+    const issuesFixture = loadFixtureRaw('issues-labelled.json')
+    const githubSource = createGitHubSource({
+      fetchImpl: vi.fn<typeof fetch>(async (input) => {
+        if (String(input).includes('/issues/comments')) {
+          return jsonResponse([])
+        }
+        return jsonResponse(issuesFixture)
+      }),
+    })
+
+    const linearStub: IssueSource = {
+      name: 'linear',
+      async poll(repo: string) {
+        return {
+          events: [
+            {
+              type: 'issue-labelled',
+              label: TRIGGER_LABEL,
+              repo,
+              issue: 101,
+              commentId: null,
+              author: 'alice',
+              body: 'Linear ticket body',
+              timestamp: '2026-12-22T10:00:00Z',
+            },
+          ],
+        }
+      },
+    }
+
+    expect(await collectIssues(githubSource, 'acme/widget')).toEqual([42])
+    expect(await collectIssues(linearStub, 'acme/widget')).toEqual([101])
   })
 })
