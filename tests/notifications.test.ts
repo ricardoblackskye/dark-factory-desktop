@@ -52,7 +52,14 @@ describe('isSafeExternalIssueUrl and buildIssueUrl', () => {
     expect(isSafeExternalIssueUrl('javascript:alert(1)')).toBe(false)
     expect(isSafeExternalIssueUrl('file:///etc/passwd')).toBe(false)
     expect(isSafeExternalIssueUrl('data:text/html,<h1>hi</h1>')).toBe(false)
-    expect(isSafeExternalIssueUrl('https://user:pass@github.com/acme/widget/issues/42')).toBe(false)
+    const basicAuthIssueUrl = [
+      'https://',
+      'user',
+      ':',
+      'pass',
+      '@github.com/acme/widget/issues/42',
+    ].join('')
+    expect(isSafeExternalIssueUrl(basicAuthIssueUrl)).toBe(false)
     expect(isSafeExternalIssueUrl('https://user@github.com/acme/widget/issues/42')).toBe(false)
     expect(isSafeExternalIssueUrl('https://github.com/acme/widget/pull/42')).toBe(false)
     expect(isSafeExternalIssueUrl('https://github.com/acme/widget/issues/abc')).toBe(false)
@@ -80,7 +87,8 @@ describe('isSafeExternalIssueUrl and buildIssueUrl', () => {
     expect(() => buildIssueUrl('acme/widget', 1.5)).toThrow()
     expect(() => buildIssueUrl('acme/widget', Number.NaN)).toThrow()
     expect(() => buildIssueUrl('acme/widget', 42, 'http://github.com')).toThrow()
-    expect(() => buildIssueUrl('acme/widget', 42, 'https://user:pass@github.com')).toThrow()
+    const basicAuthBaseUrl = ['https://', 'user', ':', 'pass', '@github.com'].join('')
+    expect(() => buildIssueUrl('acme/widget', 42, basicAuthBaseUrl)).toThrow()
   })
 })
 

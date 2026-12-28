@@ -4,6 +4,10 @@
     <meta charset="utf-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1" />
     <meta
+      name="description"
+      content="Dark Factory Desktop watcher status, manual controls, and recent notifications."
+    />
+    <meta
       http-equiv="Content-Security-Policy"
       content="default-src 'none'; base-uri 'none'; form-action 'none'; style-src 'unsafe-inline'; script-src 'self'"
     />
@@ -256,7 +260,7 @@
         gap: 4px;
       }
 
-      .field label {
+      .field-label {
         font-size: 11px;
         font-weight: 600;
         color: var(--text-muted);
@@ -375,7 +379,6 @@
         font-size: 12px;
       }
     </style>
-    <script defer src="./panel.js"></script>
   </head>
   <body>
     <main class="container">
@@ -418,8 +421,8 @@
         </div>
         <form id="run-now-form" novalidate>
           <div class="form-row">
-            <div class="field">
-              <label for="run-now-repo">Repository</label>
+            <label class="field">
+              <span class="field-label">Repository</span>
               <input
                 id="run-now-repo"
                 name="repo"
@@ -429,10 +432,9 @@
                 autocomplete="off"
                 required
               />
-              <datalist id="watched-repos-datalist"></datalist>
-            </div>
-            <div class="field">
-              <label for="run-now-issue">Issue #</label>
+            </label>
+            <label class="field">
+              <span class="field-label">Issue #</span>
               <input
                 id="run-now-issue"
                 name="issue"
@@ -442,24 +444,25 @@
                 placeholder="42"
                 required
               />
-            </div>
-            <div class="field">
-              <label for="run-now-mode">Mode</label>
+            </label>
+            <label class="field">
+              <span class="field-label">Mode</span>
               <select id="run-now-mode" name="mode">
                 <option value="start">Start</option>
                 <option value="resume">Resume</option>
               </select>
-            </div>
+            </label>
           </div>
+          <datalist id="watched-repos-datalist"></datalist>
 
-          <div id="run-now-reply-group" class="field" hidden>
-            <label for="run-now-reply">Reply body (optional for resume)</label>
+          <label id="run-now-reply-group" class="field" hidden>
+            <span class="field-label">Reply body (optional for resume)</span>
             <textarea
               id="run-now-reply"
               name="replyBody"
               placeholder="Provide an answer for a parked question…"
             ></textarea>
-          </div>
+          </label>
 
           <div class="form-footer">
             <span id="run-now-feedback" class="feedback" role="status" aria-live="polite"></span>
@@ -477,5 +480,6 @@
         </div>
       </section>
     </main>
+    <script src="./panel.js"></script>
   </body>
 </html>
