@@ -500,6 +500,67 @@ describe('resolveSpawnCommand', () => {
     expect(() => resolveSpawnCommand([])).toThrow(FactoryRunnerError)
     expect(() => resolveSpawnCommand(['   ', 'run'])).toThrow(FactoryRunnerError)
   })
+
+  it('resolves win32 npm under Electron via node.exe on PATH and npm_execpath without ELECTRON_RUN_AS_NODE', () => {
+    const nodeExe = 'C:\\Program Files\\nodejs\\node.exe'
+    const npmExecPath = 'C:\\Program Files\\nodejs\\node_modules\\npm\\bin\\npm-cli.js'
+    const resolved = resolveSpawnCommand(['npm', 'run', 'df:local-run', '--'], {
+      platform: 'win32',
+      isElectron: true,
+      execPath: 'C:\\App\\electron.exe',
+      env: {
+        PATH: ' ; "C:\\Program Files\\nodejs" ; C:\\Windows\\System32 ',
+        npm_execpath: npmExecPath,
+      },
+      fileExists: (filePath) => filePath === nodeExe || filePath === npmExecPath,
+    })
+
+    expect(resolved).toEqual({
+      command: nodeExe,
+      prefixArgs: [npmExecPath, 'run', 'df:local-run', '--'],
+    })
+    expect(resolved.env).toBeUndefined()
+  })
+
+  it('resolves win32 npm under Electron via node.exe on PATH and sibling npm-cli.js when npm_execpath is absent', () => {
+    const nodeExe = 'C:\\Program Files\\nodejs\\node.exe'
+    const siblingNpmCli = 'C:\\Program Files\\nodejs\\node_modules\\npm\\bin\\npm-cli.js'
+    const resolved = resolveSpawnCommand(['npm', 'run', 'df:local-run', '--'], {
+      platform: 'win32',
+      isElectron: true,
+      execPath: 'C:\\App\\electron.exe',
+      env: {
+        Path: 'C:\\Program Files\\nodejs',
+      },
+      fileExists: (filePath) => filePath === nodeExe || filePath === siblingNpmCli,
+    })
+
+    expect(resolved).toEqual({
+      command: nodeExe,
+      prefixArgs: [siblingNpmCli, 'run', 'df:local-run', '--'],
+    })
+    expect(resolved.env).toBeUndefined()
+  })
+
+  it('falls back to execPath + npm_execpath with ELECTRON_RUN_AS_NODE=1 on win32 Electron when node.exe is not on PATH', () => {
+    const npmExecPath = 'C:\\tools\\npm\\bin\\npm-cli.js'
+    const resolved = resolveSpawnCommand(['npm', 'run', 'df:local-run', '--'], {
+      platform: 'win32',
+      isElectron: true,
+      execPath: 'C:\\App\\electron.exe',
+      env: {
+        PATH: 'C:\\Windows\\System32',
+        npm_execpath: npmExecPath,
+      },
+      fileExists: (filePath) => filePath === npmExecPath,
+    })
+
+    expect(resolved).toEqual({
+      command: 'C:\\App\\electron.exe',
+      prefixArgs: [npmExecPath, 'run', 'df:local-run', '--'],
+      env: { ELECTRON_RUN_AS_NODE: '1' },
+    })
+  })
 })
 
 describe('formatLogTimestamp and buildRunLogPath', () => {
@@ -1679,6 +1740,53 @@ setTimeout(() => {
         vi.doUnmock('node:fs')
         vi.resetModules()
       }
+    })
+  })
+
+  it('forwards resolved.env (e.g. ELECTRON_RUN_AS_NODE=1) to spawnImpl options.env', async () => {
+    await withAsyncTempDir('dfd-runner-electron-env-', async (tempDir) => {
+      const agentEveDir = path.join(tempDir, 'agent-eve')
+      const logsDir = path.join(tempDir, 'logs')
+      mkdirSync(agentEveDir, { recursive: true })
+
+      let capturedSpawnOptions: { env?: NodeJS.ProcessEnv } | undefined
+      const mockSpawn = vi.fn((_cmd: string, _args: readonly string[], opts?: unknown) => {
+        capturedSpawnOptions = opts as { env?: NodeJS.ProcessEnv } | undefined
+        const child = new EventEmitter() as ChildProcess
+        const stdout = new PassThrough()
+        const stderr = new PassThrough()
+        child.stdout = stdout
+        child.stderr = stderr
+        queueMicrotask(() => {
+          stdout.end('ok\n')
+          stderr.end()
+          child.emit('close', 0, null)
+        })
+        return child
+      }) as unknown as typeof nodeSpawn
+
+      const runner = createFactoryRunner({
+        config: {
+          agentEvePath: agentEveDir,
+          factoryCommand: [process.execPath, 'runner.mjs'],
+        },
+        logsDir,
+        spawnImpl: mockSpawn,
+        resolveSpawnCommand: () => ({
+          command: 'C:\\App\\electron.exe',
+          prefixArgs: ['C:\\tools\\npm-cli.js', 'run', 'df:local-run', '--'],
+          env: { ELECTRON_RUN_AS_NODE: '1' },
+        }),
+      })
+
+      const result = await runner.run({
+        repo: 'acme/widget',
+        issue: 29,
+        mode: 'start',
+      })
+
+      expect(result.status).toBe('completed')
+      expect(capturedSpawnOptions?.env?.ELECTRON_RUN_AS_NODE).toBe('1')
     })
   })
 })

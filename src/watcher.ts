@@ -217,6 +217,10 @@ export function createWatcher(options: CreateWatcherOptions): Watcher {
       let maxRateLimitRetryAfterMs: number | null = null
 
       for (const repo of repos) {
+        if (stopped || paused) {
+          break
+        }
+
         let pollResult: PollResult
         try {
           pollResult = await options.source.poll(repo)
@@ -225,7 +229,14 @@ export function createWatcher(options: CreateWatcherOptions): Watcher {
           options.logger?.error(`Poll failed for ${repo}: ${message}`)
           hadError = true
           firstErrorMessage ??= message
+          if (stopped || paused) {
+            break
+          }
           continue
+        }
+
+        if (stopped || paused) {
+          break
         }
 
         if (pollResult.rateLimited === true) {
@@ -235,6 +246,10 @@ export function createWatcher(options: CreateWatcherOptions): Watcher {
         }
 
         for (const event of pollResult.events) {
+          if (stopped || paused) {
+            break
+          }
+
           if (options.store.hasHandled(event)) {
             continue
           }

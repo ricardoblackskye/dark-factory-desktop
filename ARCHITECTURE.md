@@ -90,10 +90,9 @@ disabled.
 
 `src/factory-runner.ts` spawns `config.factoryCommand` (default `npm run df:local-run --`) in
 `config.agentEvePath` without a shell (`shell: false`, with `resolveSpawnCommand` resolving
-`npm` / `npm.cmd` on Windows to `process.execPath` + `npm-cli.js`; note that when wired into
-Electron (`#8`/`#9`/`#12`) on Windows, `process.execPath` will be Electron, requiring
-`ELECTRON_RUN_AS_NODE=1` or explicit Node resolution) and emits only the CLI flags accepted by
-`agent-eve`:
+`npm` / `npm.cmd` on Windows to `node.exe` on `PATH` — or `process.execPath` with
+`ELECTRON_RUN_AS_NODE=1` when running inside Electron — plus `npm-cli.js`) and emits only the CLI
+flags accepted by `agent-eve`:
 
 - **Start:** `--repo <owner>/<repo> --issue <n> [--workspace-root <path>] [--allow-remote-store]`
 - **Resume:** same flags plus `--resume` and `--answer-file <path>` (written per reply with `0600`
@@ -119,8 +118,8 @@ GitHub, Linear, Jira, or ADO adapters to plug in without changing the watcher or
   keys, and `ETag` values (`If-None-Match` → `304 Not Modified`), and skips polling
   `/issues/comments` altogether whenever no watched issue is currently parked with `needs-answer`.
 - **Single-page scope (`#6`):** polls a single page (`per_page=100`) per endpoint; pagination via
-  `Link: rel="next"` for busy repos with >100 open issues is deferred to `#8`, and cross-restart
-  idempotency lives in `#7`.
+  `Link: rel="next"` for busy repos with >100 open issues is deferred to a future issue, and
+  cross-restart idempotency lives in `#7`.
 - **Bot & self-traffic filtering:** ignores pull requests returned by `/issues`, bot accounts
   (`type === 'Bot'` or `*[bot]`), Eve comments prefixed with `🤖 **Eve** (Dark Factory)`, and
   plan comments containing `<!-- dark-factory:plan -->`.

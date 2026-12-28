@@ -213,7 +213,7 @@ export function renderSettingsHtml(options: {
       <dt>Rate limit</dt>
       <dd>${escapeHtml(formatRateLimitText(options.watcherStatus.rateLimit))}</dd>
       <dt>Last error</dt>
-      <dd>${escapeHtml(options.watcherStatus.lastError ?? 'None')}</dd>`
+      <dd>${escapeHtml(options.watcherStatus.lastError?.trim() || 'None')}</dd>`
 
   return `<!doctype html>
 <html lang="en">

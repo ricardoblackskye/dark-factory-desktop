@@ -36,6 +36,7 @@ let tray: Tray | null = null
 let settingsWindow: BrowserWindow | null = null
 let watcher: Watcher | null = null
 let isQuitting = false
+let lastRenderedUiKey: string | null = null
 let watcherStatus: WatcherStatusSummary = {
   state: 'not-configured',
   lastPollAt: null,
@@ -70,7 +71,26 @@ function buildSettingsDataUrl(): string {
   return `data:text/html;charset=utf-8,${encodeURIComponent(html)}`
 }
 
+function buildRenderedUiKey(): string {
+  return JSON.stringify({
+    state: watcherStatus.state,
+    lastPollAt: watcherStatus.lastPollAt,
+    lastError: watcherStatus.lastError,
+    consecutiveErrors: watcherStatus.consecutiveErrors ?? 0,
+    rateLimit: watcherStatus.rateLimit,
+    openAtLogin: getOpenAtLogin(),
+  })
+}
+
 function refreshWatcherUi(): void {
+  if (isQuitting) {
+    return
+  }
+  const uiKey = buildRenderedUiKey()
+  if (uiKey === lastRenderedUiKey) {
+    return
+  }
+  lastRenderedUiKey = uiKey
   tray?.setToolTip(formatTrayTooltip(describeApp(), watcherStatus))
   refreshTrayMenu()
   if (settingsWindow && !settingsWindow.isDestroyed()) {
@@ -83,10 +103,7 @@ function setOpenAtLogin(openAtLogin: boolean): void {
     return
   }
   app.setLoginItemSettings(buildLoginItemSettings({ ...loginItemContext(), openAtLogin }))
-  refreshTrayMenu()
-  if (settingsWindow && !settingsWindow.isDestroyed()) {
-    void settingsWindow.loadURL(buildSettingsDataUrl())
-  }
+  refreshWatcherUi()
 }
 
 function toMenuItem(descriptor: TrayMenuItemDescriptor): MenuItemConstructorOptions {
@@ -190,6 +207,14 @@ function openSettingsWindow(): void {
   })
 }
 
+function collectTokenSecrets(token: string | null): string[] | undefined {
+  if (!token) {
+    return undefined
+  }
+  const unique = [...new Set([token, token.trim()].filter((value) => value.length > 0))]
+  return unique.length > 0 ? unique : undefined
+}
+
 async function startWatcher(logger: SafeLogger): Promise<void> {
   let token: string | null = null
   try {
@@ -211,10 +236,13 @@ async function startWatcher(logger: SafeLogger): Promise<void> {
       return
     }
 
-    logger.addSecret(token)
+    const tokenSecrets = collectTokenSecrets(token) ?? []
+    for (const secret of tokenSecrets) {
+      logger.addSecret(secret)
+    }
     const store = createStateStore({ statePath: config.statePath, logger })
     const source = createGitHubSource({ token })
-    const runner = createFactoryRunner({ config, secrets: [token] })
+    const runner = createFactoryRunner({ config, secrets: tokenSecrets })
     const pollIntervalMs = config.pollIntervalSeconds * 1_000
     watcher = createWatcher({
       source,
@@ -224,7 +252,7 @@ async function startWatcher(logger: SafeLogger): Promise<void> {
       pollIntervalMs,
       maxBackoffMs: Math.max(DEFAULT_MAX_BACKOFF_MS, pollIntervalMs),
       logger,
-      secrets: [token],
+      secrets: tokenSecrets,
     })
     watcher.onStatusChange((nextStatus) => {
       watcherStatus = nextStatus
@@ -233,7 +261,7 @@ async function startWatcher(logger: SafeLogger): Promise<void> {
     watcher.start()
   } catch (err: unknown) {
     const message = err instanceof Error ? err.message : String(err)
-    const safeMessage = redactSecrets(message, token ? [token] : undefined)
+    const safeMessage = redactSecrets(message, collectTokenSecrets(token))
     logger.error(`Watcher not started: ${safeMessage}`)
     watcherStatus = {
       state: 'not-configured',

@@ -648,6 +648,106 @@ describe('createWatcher', () => {
       expect(poll).toHaveBeenCalledTimes(3)
     })
 
+    it('does not dispatch events or poll remaining repos when paused mid-poll, leaving events available after resume', async () => {
+      const repo1Deferred = createDeferred<PollResult>()
+      const event = makeIssueLabelledEvent({ repo: 'acme/repo-a', issue: 101 })
+      let repo1Calls = 0
+      const poll = vi.fn(async (repo: string): Promise<PollResult> => {
+        if (repo === 'acme/repo-a') {
+          repo1Calls += 1
+          if (repo1Calls === 1) {
+            return repo1Deferred.promise
+          }
+          return { events: [event] }
+        }
+        return { events: [] }
+      })
+
+      const store = createMemoryStore()
+      const markHandledSpy = vi.spyOn(store, 'markHandled')
+      const runner = createMockRunner()
+
+      const watcher = track(
+        createWatcher({
+          source: { name: 'github', poll },
+          store,
+          runner,
+          repos: ['acme/repo-a', 'acme/repo-b'],
+          pollIntervalMs: 5_000,
+        }),
+      )
+
+      watcher.start()
+      expect(poll).toHaveBeenCalledTimes(1)
+      expect(poll).toHaveBeenCalledWith('acme/repo-a')
+
+      // Pause while repo-a poll is still pending
+      watcher.pause()
+      repo1Deferred.resolve({ events: [event] })
+      await vi.advanceTimersByTimeAsync(0)
+
+      // repo-b must NOT be polled, runner must NOT run, store must NOT mark handled
+      expect(poll).toHaveBeenCalledTimes(1)
+      expect(runner.requests).toHaveLength(0)
+      expect(markHandledSpy).not.toHaveBeenCalled()
+      expect(store.hasHandled(event)).toBe(false)
+      expect(watcher.getStatus().state).toBe('paused')
+      expect(watcher.getStatus().nextPollAt).toBeNull()
+
+      // Resuming polls again and dispatches the still-unhandled event
+      watcher.resume()
+      await vi.advanceTimersByTimeAsync(0)
+
+      expect(poll).toHaveBeenCalledTimes(3)
+      expect(poll).toHaveBeenNthCalledWith(2, 'acme/repo-a')
+      expect(poll).toHaveBeenNthCalledWith(3, 'acme/repo-b')
+      expect(runner.requests).toEqual([{ repo: 'acme/repo-a', issue: 101, mode: 'start' }])
+      expect(store.hasHandled(event)).toBe(true)
+    })
+
+    it('does not dispatch events, poll remaining repos, or schedule a timer when stopped mid-poll', async () => {
+      const repo1Deferred = createDeferred<PollResult>()
+      const event = makeIssueLabelledEvent({ repo: 'acme/repo-a', issue: 202 })
+      const poll = vi.fn(async (repo: string): Promise<PollResult> => {
+        if (repo === 'acme/repo-a') {
+          return repo1Deferred.promise
+        }
+        return { events: [] }
+      })
+
+      const store = createMemoryStore()
+      const runner = createMockRunner()
+
+      const watcher = track(
+        createWatcher({
+          source: { name: 'github', poll },
+          store,
+          runner,
+          repos: ['acme/repo-a', 'acme/repo-b'],
+          pollIntervalMs: 5_000,
+        }),
+      )
+
+      watcher.start()
+      expect(poll).toHaveBeenCalledTimes(1)
+      expect(poll).toHaveBeenCalledWith('acme/repo-a')
+
+      // Stop while repo-a poll is still pending
+      watcher.stop()
+      repo1Deferred.resolve({ events: [event] })
+      await vi.advanceTimersByTimeAsync(0)
+
+      expect(poll).toHaveBeenCalledTimes(1)
+      expect(runner.requests).toHaveLength(0)
+      expect(store.hasHandled(event)).toBe(false)
+      expect(watcher.getStatus().state).toBe('stopped')
+      expect(watcher.getStatus().nextPollAt).toBeNull()
+
+      // No timer should have been scheduled
+      await vi.advanceTimersByTimeAsync(60_000)
+      expect(poll).toHaveBeenCalledTimes(1)
+    })
+
     it('delivers cloned status snapshots, isolates listener errors, and supports idempotent unsubscribe', async () => {
       const poll = vi.fn(async (): Promise<PollResult> => ({ events: [] }))
       const watcher = track(

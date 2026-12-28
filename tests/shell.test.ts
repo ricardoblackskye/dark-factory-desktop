@@ -566,4 +566,19 @@ describe('renderSettingsHtml with watcherStatus', () => {
 
     expect(html).toContain('<dd>Limited</dd>')
   })
+
+  it('normalizes whitespace-only lastError to None', () => {
+    const html = renderSettingsHtml({
+      appLabel: 'Dark Factory Desktop',
+      version: '0.1.0',
+      openAtLogin: false,
+      loginItemSupported: true,
+      watcherStatus: makeWatcherStatus({
+        lastError: '   \n\t  ',
+      }),
+    })
+
+    expect(html).toContain('<dt>Last error</dt>')
+    expect(html).toContain('<dd>None</dd>')
+  })
 })

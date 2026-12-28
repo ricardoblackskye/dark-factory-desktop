@@ -52,11 +52,13 @@ export interface ResolveSpawnCommandOptions {
   execPath?: string
   env?: NodeJS.ProcessEnv
   fileExists?: (filePath: string) => boolean
+  isElectron?: boolean
 }
 
 export interface ResolvedSpawnCommand {
   command: string
   prefixArgs: string[]
+  env?: Record<string, string>
 }
 
 function normalizeRepo(repo: string): string {
@@ -215,6 +217,27 @@ export function buildFactoryArgs(
   ]
 }
 
+function findNodeExeOnWindowsPath(
+  env: NodeJS.ProcessEnv,
+  fileExists: (filePath: string) => boolean,
+): string | undefined {
+  const rawPath = env.PATH ?? env.Path ?? ''
+  for (const rawEntry of rawPath.split(';')) {
+    const dir = rawEntry
+      .trim()
+      .replace(/^"+|"+$/g, '')
+      .trim()
+    if (dir.length === 0) {
+      continue
+    }
+    const candidate = path.win32.join(dir, 'node.exe')
+    if (fileExists(candidate)) {
+      return candidate
+    }
+  }
+  return undefined
+}
+
 export function resolveSpawnCommand(
   factoryCommand: readonly string[],
   options?: ResolveSpawnCommandOptions,
@@ -231,30 +254,70 @@ export function resolveSpawnCommand(
   const execPath = options?.execPath ?? process.execPath
   const env = options?.env ?? process.env
   const fileExists = options?.fileExists ?? existsSync
+  const isElectron = options?.isElectron ?? typeof process.versions.electron === 'string'
 
   const executable = factoryCommand[0]
   const lowerExecutable = executable.toLowerCase()
 
   if (platform === 'win32' && (lowerExecutable === 'npm' || lowerExecutable === 'npm.cmd')) {
     const npmExecPath = env.npm_execpath?.trim()
-    if (npmExecPath && JS_SCRIPT_EXTENSION_PATTERN.test(npmExecPath) && fileExists(npmExecPath)) {
-      return {
-        command: execPath,
-        prefixArgs: [npmExecPath, ...factoryCommand.slice(1)],
-      }
-    }
+    const validNpmExecPath =
+      npmExecPath && JS_SCRIPT_EXTENSION_PATTERN.test(npmExecPath) && fileExists(npmExecPath)
+        ? npmExecPath
+        : undefined
 
-    const siblingNpmCli = path.win32.join(
-      path.win32.dirname(execPath),
-      'node_modules',
-      'npm',
-      'bin',
-      'npm-cli.js',
-    )
-    if (fileExists(siblingNpmCli)) {
-      return {
-        command: execPath,
-        prefixArgs: [siblingNpmCli, ...factoryCommand.slice(1)],
+    if (isElectron) {
+      const nodeExe = findNodeExeOnWindowsPath(env, fileExists)
+      if (nodeExe !== undefined) {
+        if (validNpmExecPath !== undefined) {
+          return {
+            command: nodeExe,
+            prefixArgs: [validNpmExecPath, ...factoryCommand.slice(1)],
+          }
+        }
+
+        const siblingNpmCli = path.win32.join(
+          path.win32.dirname(nodeExe),
+          'node_modules',
+          'npm',
+          'bin',
+          'npm-cli.js',
+        )
+        if (fileExists(siblingNpmCli)) {
+          return {
+            command: nodeExe,
+            prefixArgs: [siblingNpmCli, ...factoryCommand.slice(1)],
+          }
+        }
+      }
+
+      if (validNpmExecPath !== undefined) {
+        return {
+          command: execPath,
+          prefixArgs: [validNpmExecPath, ...factoryCommand.slice(1)],
+          env: { ELECTRON_RUN_AS_NODE: '1' },
+        }
+      }
+    } else {
+      if (validNpmExecPath !== undefined) {
+        return {
+          command: execPath,
+          prefixArgs: [validNpmExecPath, ...factoryCommand.slice(1)],
+        }
+      }
+
+      const siblingNpmCli = path.win32.join(
+        path.win32.dirname(execPath),
+        'node_modules',
+        'npm',
+        'bin',
+        'npm-cli.js',
+      )
+      if (fileExists(siblingNpmCli)) {
+        return {
+          command: execPath,
+          prefixArgs: [siblingNpmCli, ...factoryCommand.slice(1)],
+        }
       }
     }
   }
@@ -312,6 +375,7 @@ export interface FactoryRunnerOptions {
   logsDir?: string
   tempRootDir?: string
   spawnImpl?: typeof spawn
+  resolveSpawnCommand?: typeof resolveSpawnCommand
   now?: () => Date
   secrets?: Iterable<string>
 }
@@ -379,6 +443,7 @@ export function createFactoryRunner(options: FactoryRunnerOptions): FactoryRunne
   const logsDir = options.logsDir ?? path.join(process.cwd(), 'logs')
   const tempRootDir = options.tempRootDir ?? os.tmpdir()
   const spawnImpl = options.spawnImpl ?? spawn
+  const resolveSpawnCommandImpl = options.resolveSpawnCommand ?? resolveSpawnCommand
   const now = options.now ?? (() => new Date())
   const activeRuns = new Map<string, string>()
 
@@ -397,7 +462,7 @@ export function createFactoryRunner(options: FactoryRunnerOptions): FactoryRunne
       const normalized = validateRunRequest(mergedRequest)
       validateAgentEvePath(options.config.agentEvePath, options.config.factoryCommand)
       const agentEvePath = options.config.agentEvePath.trim()
-      const resolved = resolveSpawnCommand(options.config.factoryCommand)
+      const resolved = resolveSpawnCommandImpl(options.config.factoryCommand)
 
       const key = buildRunKey(normalized.repo, normalized.issue)
       const activeRunStartedAt = activeRuns.get(key)
@@ -513,6 +578,7 @@ export function createFactoryRunner(options: FactoryRunnerOptions): FactoryRunne
                 cwd: agentEvePath,
                 stdio: ['ignore', 'pipe', 'pipe'],
                 shell: false,
+                ...(resolved.env !== undefined ? { env: { ...process.env, ...resolved.env } } : {}),
               })
             } catch (error) {
               rejectSpawnError(error)
