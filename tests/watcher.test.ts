@@ -2,12 +2,14 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import type { FactoryRunRequest, FactoryRunResult, FactoryRunner } from '../src/factory-runner.js'
 import { GitHubSourceError } from '../src/github-source.js'
 import { createSafeLogger, REDACTED } from '../src/logger.js'
+import type { FactoryNotification } from '../src/notifications.js'
 import type {
   CommentCreatedEvent,
   IssueLabelledEvent,
   IssueSource,
   PollResult,
   SourceEvent,
+  SourceNotification,
 } from '../src/source.js'
 import { StateStoreError, type StateStore } from '../src/state-store.js'
 import {
@@ -995,6 +997,315 @@ describe('createWatcher', () => {
       expect(watcher2.getStatus().lastError).not.toContain(customSecret)
       expect(storeErrorLogs[0]).not.toContain(token)
       expect(storeErrorLogs[0]).not.toContain(customSecret)
+    })
+  })
+
+  describe('notifications and runNowForIssue', () => {
+    it('forwards pollResult.notifications to onNotification listeners with unsubscribe and error isolation', async () => {
+      const customSecret = 'poll-notification-secret'
+      const sourceNotifications: SourceNotification[] = [
+        {
+          kind: 'plan-ready',
+          repo: 'acme/app',
+          issue: 42,
+          commentId: '9005',
+          summary: `Plan posted with secret=${customSecret}`,
+          timestamp: '2026-01-01T00:01:00.000Z',
+        },
+        {
+          kind: 'run-blocked',
+          repo: 'acme/app',
+          issue: 43,
+          commentId: null,
+          summary: 'Issue is marked blocked.',
+          timestamp: '2026-01-01T00:02:00.000Z',
+        },
+      ]
+
+      let pollCount = 0
+      const poll = vi.fn(async (): Promise<PollResult> => {
+        pollCount += 1
+        return {
+          events: [],
+          notifications: pollCount === 1 ? sourceNotifications : [sourceNotifications[0]!],
+        }
+      })
+
+      const watcher = track(
+        createWatcher({
+          source: { name: 'github', poll },
+          store: createMemoryStore(),
+          runner: createMockRunner(),
+          repos: ['acme/app'],
+          pollIntervalMs: 5_000,
+          webBaseUrl: 'https://github.enterprise.example',
+          secrets: [customSecret],
+        }),
+      )
+
+      const received: FactoryNotification[] = []
+      const secondListenerReceived: FactoryNotification[] = []
+
+      watcher.onNotification(() => {
+        throw new Error('notification listener boom')
+      })
+      const unsubscribe = watcher.onNotification((notification) => {
+        received.push(notification)
+        // Mutating snapshot must not leak to other listeners
+        notification.body = 'MUTATED'
+      })
+      watcher.onNotification((notification) => {
+        secondListenerReceived.push(notification)
+      })
+
+      watcher.start()
+      await vi.advanceTimersByTimeAsync(0)
+
+      expect(received).toHaveLength(2)
+      expect(secondListenerReceived).toHaveLength(2)
+      expect(secondListenerReceived[0]).toEqual({
+        kind: 'plan-ready',
+        repo: 'acme/app',
+        issue: 42,
+        url: 'https://github.enterprise.example/acme/app/issues/42',
+        title: 'Plan ready: acme/app#42',
+        body: `Plan posted with secret=${REDACTED}`,
+        dedupeKey: 'source:plan-ready:acme/app#42:9005',
+        timestamp: '2026-01-01T00:01:00.000Z',
+      })
+      expect(secondListenerReceived[1]).toEqual({
+        kind: 'run-blocked',
+        repo: 'acme/app',
+        issue: 43,
+        url: 'https://github.enterprise.example/acme/app/issues/43',
+        title: 'Run blocked: acme/app#43',
+        body: 'Issue is marked blocked.',
+        dedupeKey: 'source:run-blocked:acme/app#43:2026-01-01T00:02:00.000Z',
+        timestamp: '2026-01-01T00:02:00.000Z',
+      })
+
+      unsubscribe()
+      unsubscribe() // idempotent
+
+      await vi.advanceTimersByTimeAsync(5_000)
+      expect(received).toHaveLength(2)
+      expect(secondListenerReceived).toHaveLength(3)
+    })
+
+    it('emits notifications on FactoryRunner completion for all 4 outcomes via readLogTail and on !ok / rejection / sync throw', async () => {
+      const customSecret = 'run-error-secret'
+      const logContents: Record<string, string> = {
+        '/logs/1.log': 'Posted plan <!-- dark-factory:plan -->',
+        '/logs/2.log': 'Issue labelled needs-answer awaiting reply',
+        '/logs/3.log': 'status: blocked due to claim held',
+        '/logs/4.log': 'All checks passed cleanly',
+      }
+
+      const events = [
+        makeIssueLabelledEvent({ issue: 1 }),
+        makeIssueLabelledEvent({ issue: 2 }),
+        makeIssueLabelledEvent({ issue: 3 }),
+        makeIssueLabelledEvent({ issue: 4 }),
+        makeIssueLabelledEvent({ issue: 5 }),
+        makeIssueLabelledEvent({ issue: 6 }),
+        makeIssueLabelledEvent({ issue: 7 }),
+      ]
+
+      let polled = false
+      const poll = vi.fn(async (): Promise<PollResult> => {
+        if (polled) {
+          return { events: [] }
+        }
+        polled = true
+        return { events }
+      })
+
+      const runner: FactoryRunner = {
+        isRunning: () => false,
+        run(request: FactoryRunRequest): Promise<FactoryRunResult> {
+          if (request.issue === 6) {
+            return Promise.reject(new Error(`async failure secret=${customSecret}`))
+          }
+          if (request.issue === 7) {
+            throw new Error(`sync failure secret=${customSecret}`)
+          }
+          if (request.issue === 5) {
+            return Promise.resolve({
+              status: 'completed',
+              ok: false,
+              exitCode: 2,
+              signal: null,
+              logPath: '/logs/5.log',
+              durationMs: 10,
+              repo: request.repo,
+              issue: request.issue,
+              mode: request.mode,
+            })
+          }
+          return Promise.resolve({
+            status: 'completed',
+            ok: true,
+            exitCode: 0,
+            signal: null,
+            logPath: `/logs/${request.issue}.log`,
+            durationMs: 10,
+            repo: request.repo,
+            issue: request.issue,
+            mode: request.mode,
+          })
+        },
+      }
+
+      const readLogTail = vi.fn((logPath: string) => logContents[logPath])
+      const watcher = track(
+        createWatcher({
+          source: { name: 'github', poll },
+          store: createMemoryStore(),
+          runner,
+          repos: ['acme/app'],
+          pollIntervalMs: 5_000,
+          readLogTail,
+          secrets: [customSecret],
+        }),
+      )
+
+      const notifications: FactoryNotification[] = []
+      watcher.onNotification((n) => notifications.push(n))
+
+      watcher.start()
+      await vi.advanceTimersByTimeAsync(0)
+
+      expect(readLogTail).toHaveBeenCalledTimes(4)
+      expect(readLogTail).not.toHaveBeenCalledWith('/logs/5.log')
+
+      const byIssue = new Map(notifications.map((n) => [n.issue, n]))
+      expect(byIssue.get(1)).toMatchObject({
+        kind: 'plan-ready',
+        dedupeKey: 'run:plan-ready:acme/app#1:/logs/1.log',
+      })
+      expect(byIssue.get(2)).toMatchObject({
+        kind: 'question',
+        dedupeKey: 'run:question:acme/app#2:/logs/2.log',
+      })
+      expect(byIssue.get(3)).toMatchObject({
+        kind: 'run-blocked',
+        dedupeKey: 'run:run-blocked:acme/app#3:/logs/3.log',
+      })
+      expect(byIssue.get(4)).toMatchObject({
+        kind: 'done',
+        dedupeKey: 'run:done:acme/app#4:/logs/4.log',
+      })
+      expect(byIssue.get(5)).toMatchObject({
+        kind: 'run-blocked',
+        dedupeKey: 'run:run-blocked:acme/app#5:/logs/5.log',
+      })
+      expect(byIssue.get(6)).toMatchObject({
+        kind: 'run-blocked',
+        body: `async failure secret=${REDACTED}`,
+      })
+      expect(byIssue.get(6)?.dedupeKey).toMatch(/^run-error:acme\/app#6:/)
+      expect(byIssue.get(7)).toMatchObject({
+        kind: 'run-blocked',
+        body: `sync failure secret=${REDACTED}`,
+      })
+      expect(byIssue.get(7)?.dedupeKey).toMatch(/^run-error:acme\/app#7:/)
+    })
+
+    it('runNowForIssue dispatches start (default) and resume runs, returns FactoryRunResult including busy, updates activeRuns, and emits notifications', async () => {
+      const startDeferred = createDeferred<FactoryRunResult>()
+      const runner = createMockRunner((request) => {
+        if (request.issue === 10) {
+          return startDeferred.promise
+        }
+        if (request.issue === 11) {
+          return Promise.resolve({
+            status: 'completed',
+            ok: true,
+            exitCode: 0,
+            signal: null,
+            logPath: '/logs/11.log',
+            durationMs: 12,
+            repo: request.repo,
+            issue: request.issue,
+            mode: request.mode,
+          })
+        }
+        return Promise.resolve({
+          status: 'busy',
+          repo: request.repo,
+          issue: request.issue,
+          mode: request.mode,
+          activeRunStartedAt: '2026-01-01T00:00:00.000Z',
+        })
+      })
+
+      const watcher = track(
+        createWatcher({
+          source: { name: 'github', poll: vi.fn(async () => ({ events: [] })) },
+          store: createMemoryStore(),
+          runner,
+          repos: ['acme/app'],
+          pollIntervalMs: 5_000,
+          readLogTail: () => 'All done',
+        }),
+      )
+
+      const notifications: FactoryNotification[] = []
+      watcher.onNotification((n) => notifications.push(n))
+
+      // 1. Default mode = 'start'
+      const startPromise = watcher.runNowForIssue({ repo: 'acme/app', issue: 10 })
+      expect(watcher.getStatus().activeRuns).toBe(1)
+      expect(runner.requests[0]).toEqual({ repo: 'acme/app', issue: 10, mode: 'start' })
+
+      // 2. Resume with replyBody
+      const resumeResult = await watcher.runNowForIssue({
+        repo: 'acme/app',
+        issue: 11,
+        mode: 'resume',
+        replyBody: 'Approved!',
+      })
+      expect(runner.requests[1]).toEqual({
+        repo: 'acme/app',
+        issue: 11,
+        mode: 'resume',
+        replyBody: 'Approved!',
+      })
+      expect(resumeResult).toMatchObject({
+        status: 'completed',
+        ok: true,
+        issue: 11,
+        mode: 'resume',
+      })
+
+      // 3. Busy result -> returned directly, no notification emitted
+      const busyResult = await watcher.runNowForIssue({ repo: 'acme/app', issue: 12 })
+      expect(busyResult).toEqual({
+        status: 'busy',
+        repo: 'acme/app',
+        issue: 12,
+        mode: 'start',
+        activeRunStartedAt: '2026-01-01T00:00:00.000Z',
+      })
+
+      // Complete the in-flight start run
+      startDeferred.resolve({
+        status: 'completed',
+        ok: true,
+        exitCode: 0,
+        signal: null,
+        logPath: '/logs/10.log',
+        durationMs: 50,
+        repo: 'acme/app',
+        issue: 10,
+        mode: 'start',
+      })
+      const startResult = await startPromise
+      expect(startResult).toMatchObject({ status: 'completed', ok: true, issue: 10, mode: 'start' })
+      expect(watcher.getStatus().activeRuns).toBe(0)
+
+      // Notifications emitted for completed runs #11 and #10, not for busy #12
+      expect(notifications.map((n) => `${n.kind}:${n.issue}`)).toEqual(['done:11', 'done:10'])
     })
   })
 })

@@ -1,10 +1,11 @@
 import { DEFAULT_GITHUB_API_URL } from './github-auth.js'
 import { APP_VERSION } from './index.js'
 import { redactSecrets } from './logger.js'
-import type { IssueSource, PollResult, SourceEvent } from './source.js'
+import type { IssueSource, PollResult, SourceEvent, SourceNotification } from './source.js'
 
 export const TRIGGER_LABEL = 'dark-factory'
 export const PARKED_LABEL = 'needs-answer'
+export const BLOCKED_LABELS = new Set(['blocked', 'dark-factory-blocked'])
 export const EVE_COMMENT_PREFIX = '🤖 **Eve** (Dark Factory)'
 export const PLAN_MARKER = '<!-- dark-factory:plan -->'
 export const MIN_RATE_LIMIT_BACKOFF_MS = 1_000
@@ -338,6 +339,35 @@ function pickNonEmptyString(...values: unknown[]): string | undefined {
   return undefined
 }
 
+function hasBlockedLabel(labelNames: Set<string>): boolean {
+  for (const label of BLOCKED_LABELS) {
+    if (labelNames.has(label)) {
+      return true
+    }
+  }
+  return false
+}
+
+function extractQuestionSummary(body: string): string {
+  const trimmed = body.trimStart()
+  const withoutPrefix = trimmed.startsWith(EVE_COMMENT_PREFIX)
+    ? trimmed.slice(EVE_COMMENT_PREFIX.length)
+    : trimmed
+
+  for (const rawLine of withoutPrefix.split(/\r?\n/)) {
+    const cleaned = rawLine
+      .trim()
+      .replace(/^[-—–:|]+\s*/, '')
+      .replace(/^#+\s*/, '')
+      .trim()
+    if (cleaned.length > 0 && !cleaned.startsWith('<!--')) {
+      return cleaned
+    }
+  }
+
+  return 'Eve posted a question.'
+}
+
 async function fetchEndpointArray(
   url: string,
   headers: Record<string, string>,
@@ -448,6 +478,7 @@ export function createGitHubSource(options: GitHubSourceOptions = {}): IssueSour
       }
       const nextParkedIssues = new Set<number>(repoState.knownParkedIssues)
       const events: SourceEvent[] = []
+      const notifications: SourceNotification[] = []
 
       const encodedOwner = encodeURIComponent(owner)
       const encodedRepo = encodeURIComponent(repoName)
@@ -516,12 +547,28 @@ export function createGitHubSource(options: GitHubSourceOptions = {}): IssueSour
             nextParkedIssues.delete(item.number)
           }
 
+          const isBoundaryDuplicate =
+            updatedAt !== undefined &&
+            updatedAt === nextIssuesCursor.since &&
+            nextIssuesCursor.seenAtSince.has(boundaryKey)
+
+          if (
+            labelNames.has(TRIGGER_LABEL) &&
+            hasBlockedLabel(labelNames) &&
+            !isBoundaryDuplicate
+          ) {
+            notifications.push({
+              kind: 'run-blocked',
+              repo: normalizedRepo,
+              issue: item.number,
+              commentId: null,
+              summary: 'Issue is marked blocked.',
+              timestamp: updatedAt ?? now().toISOString(),
+            })
+          }
+
           const author = extractHumanLogin(item.user)
           if (labelNames.has(TRIGGER_LABEL) && !isParked && author !== null) {
-            const isBoundaryDuplicate =
-              updatedAt !== undefined &&
-              updatedAt === nextIssuesCursor.since &&
-              nextIssuesCursor.seenAtSince.has(boundaryKey)
             if (!isBoundaryDuplicate) {
               events.push({
                 type: 'issue-labelled',
@@ -601,26 +648,48 @@ export function createGitHubSource(options: GitHubSourceOptions = {}): IssueSour
               continue
             }
 
+            const body = typeof comment.body === 'string' ? comment.body : ''
+            const isBoundaryDuplicate =
+              updatedAt !== undefined &&
+              updatedAt === nextCommentsCursor.since &&
+              nextCommentsCursor.seenAtSince.has(commentKey)
+            const timestamp =
+              pickNonEmptyString(comment.created_at, comment.updated_at) ?? now().toISOString()
+
+            if (!isBoundaryDuplicate) {
+              if (body.includes(PLAN_MARKER)) {
+                notifications.push({
+                  kind: 'plan-ready',
+                  repo: normalizedRepo,
+                  issue: issueNumber,
+                  commentId: commentKey,
+                  summary: 'Plan ready and awaiting approval.',
+                  timestamp,
+                })
+              } else if (body.trimStart().startsWith(EVE_COMMENT_PREFIX)) {
+                notifications.push({
+                  kind: 'question',
+                  repo: normalizedRepo,
+                  issue: issueNumber,
+                  commentId: commentKey,
+                  summary: extractQuestionSummary(body),
+                  timestamp,
+                })
+              }
+            }
+
             const author = extractHumanLogin(comment.user)
             if (author === null) {
               continue
             }
 
-            const body = typeof comment.body === 'string' ? comment.body : ''
             if (isFactoryBotComment({ user: comment.user, body })) {
               continue
             }
 
-            if (
-              updatedAt !== undefined &&
-              updatedAt === nextCommentsCursor.since &&
-              nextCommentsCursor.seenAtSince.has(commentKey)
-            ) {
+            if (isBoundaryDuplicate) {
               continue
             }
-
-            const timestamp =
-              pickNonEmptyString(comment.created_at, comment.updated_at) ?? now().toISOString()
 
             events.push({
               type: 'comment-created',
@@ -647,7 +716,7 @@ export function createGitHubSource(options: GitHubSourceOptions = {}): IssueSour
       repoState.comments = nextCommentsCursor
       repoState.knownParkedIssues = nextParkedIssues
 
-      return { events }
+      return notifications.length > 0 ? { events, notifications } : { events }
     },
   }
 }

@@ -1,10 +1,24 @@
-import type { FactoryRunRequest, FactoryRunResult, FactoryRunner } from './factory-runner.js'
+import { closeSync, fstatSync, openSync, readSync } from 'node:fs'
+import type {
+  FactoryRunMode,
+  FactoryRunRequest,
+  FactoryRunResult,
+  FactoryRunner,
+} from './factory-runner.js'
 import { redactSecrets, type SafeLogger } from './logger.js'
+import {
+  classifyRunOutcome,
+  formatNotification,
+  type FactoryNotification,
+  type FormatNotificationInput,
+} from './notifications.js'
 import type { IssueSource, PollResult } from './source.js'
 import { dispatchEventIdempotently, type StateStore } from './state-store.js'
 
 export const DEFAULT_POLL_INTERVAL_MS = 30_000
 export const DEFAULT_MAX_BACKOFF_MS = 900_000
+
+const DEFAULT_LOG_TAIL_BYTES = 16 * 1024
 
 export type WatcherState =
   'idle' | 'running' | 'paused' | 'backing-off' | 'rate-limited' | 'stopped'
@@ -44,6 +58,8 @@ export interface CreateWatcherOptions {
   logger?: SafeLogger
   now?: () => Date
   secrets?: Iterable<string>
+  webBaseUrl?: string
+  readLogTail?: (logPath: string) => string | undefined
 }
 
 export interface Watcher {
@@ -54,6 +70,13 @@ export interface Watcher {
   pollNow(): Promise<void>
   getStatus(): WatcherStatus
   onStatusChange(listener: (status: WatcherStatus) => void): () => void
+  onNotification(listener: (notification: FactoryNotification) => void): () => void
+  runNowForIssue(request: {
+    repo: string
+    issue: number
+    mode?: FactoryRunMode
+    replyBody?: string
+  }): Promise<FactoryRunResult>
 }
 
 export function computeNextPollDelayMs(options: ComputeNextPollDelayOptions): number {
@@ -69,6 +92,32 @@ export function computeNextPollDelayMs(options: ComputeNextPollDelayOptions): nu
       : 0
 
   return Math.max(errorDelay, rateLimitDelay)
+}
+
+function defaultReadLogTail(logPath: string): string | undefined {
+  let fd: number | undefined
+  try {
+    fd = openSync(logPath, 'r')
+    const { size } = fstatSync(fd)
+    if (size <= 0) {
+      return ''
+    }
+    const bytesToRead = Math.min(size, DEFAULT_LOG_TAIL_BYTES)
+    const offset = size - bytesToRead
+    const buffer = Buffer.allocUnsafe(bytesToRead)
+    const bytesRead = readSync(fd, buffer, 0, bytesToRead, offset)
+    return buffer.subarray(0, bytesRead).toString('utf8')
+  } catch {
+    return undefined
+  } finally {
+    if (fd !== undefined) {
+      try {
+        closeSync(fd)
+      } catch {
+        // Ignore close errors.
+      }
+    }
+  }
 }
 
 function validateRepos(repos: readonly string[]): string[] {
@@ -111,13 +160,15 @@ export function createWatcher(options: CreateWatcherOptions): Watcher {
 
   const now = options.now ?? (() => new Date())
   const secrets = options.secrets ? [...options.secrets] : undefined
+  const readLogTail = options.readLogTail ?? defaultReadLogTail
 
   let stopped = false
   let paused = false
   let timer: ReturnType<typeof setTimeout> | null = null
   let inFlightPoll: Promise<void> | null = null
-  const activeRunPromises = new Set<Promise<void>>()
+  const activeRuns = new Set<symbol>()
   const listeners = new Set<(status: WatcherStatus) => void>()
+  const notificationListeners = new Set<(notification: FactoryNotification) => void>()
 
   const status: WatcherStatus = {
     state: 'idle',
@@ -150,6 +201,33 @@ export function createWatcher(options: CreateWatcherOptions): Watcher {
     }
   }
 
+  const emitNotification = (notification: FactoryNotification): void => {
+    for (const listener of [...notificationListeners]) {
+      try {
+        listener({ ...notification })
+      } catch {
+        // Isolate listener failures from the watcher loop.
+      }
+    }
+  }
+
+  const tryEmitNotification = (input: FormatNotificationInput): void => {
+    try {
+      emitNotification(formatNotification(input))
+    } catch (error) {
+      const message = formatRedactedError(error)
+      options.logger?.error(`Failed to format notification: ${message}`)
+    }
+  }
+
+  const safeReadLogTail = (logPath: string): string | undefined => {
+    try {
+      return readLogTail(logPath)
+    } catch {
+      return undefined
+    }
+  }
+
   const clearPendingTimer = (): void => {
     if (timer !== null) {
       clearTimeout(timer)
@@ -162,7 +240,7 @@ export function createWatcher(options: CreateWatcherOptions): Watcher {
     return redactSecrets(raw, secrets)
   }
 
-  const launchRun = (request: FactoryRunRequest): void => {
+  const launchRun = (request: FactoryRunRequest): Promise<FactoryRunResult> => {
     let runPromise: Promise<FactoryRunResult>
     try {
       runPromise = options.runner.run(request)
@@ -171,34 +249,75 @@ export function createWatcher(options: CreateWatcherOptions): Watcher {
       options.logger?.error(
         `Factory runner failed to start for ${request.repo}#${request.issue}: ${message}`,
       )
-      return
+      const timestamp = now().toISOString()
+      tryEmitNotification({
+        kind: 'run-blocked',
+        repo: request.repo,
+        issue: request.issue,
+        detail: message,
+        dedupeKey: `run-error:${request.repo.toLowerCase()}#${request.issue}:${timestamp}`,
+        timestamp,
+        webBaseUrl: options.webBaseUrl,
+        secrets,
+      })
+      return Promise.reject(error)
     }
 
-    const tracked: Promise<void> = runPromise
-      .then((result) => {
-        if (result.status === 'completed' && !result.ok) {
-          const message = redactSecrets(
-            `Factory run failed for ${result.repo}#${result.issue} (mode=${result.mode}, exitCode=${String(result.exitCode)}, signal=${result.signal ?? 'null'}, logPath=${result.logPath})`,
-            secrets,
+    const runToken = Symbol('active-run')
+    activeRuns.add(runToken)
+    status.activeRuns = activeRuns.size
+    emitStatus()
+
+    return runPromise
+      .then(
+        (result) => {
+          if (result.status === 'completed') {
+            if (!result.ok) {
+              const message = redactSecrets(
+                `Factory run failed for ${result.repo}#${result.issue} (mode=${result.mode}, exitCode=${String(result.exitCode)}, signal=${result.signal ?? 'null'}, logPath=${result.logPath})`,
+                secrets,
+              )
+              options.logger?.error(message)
+            }
+            const logContent = result.ok ? safeReadLogTail(result.logPath) : undefined
+            const { kind, detail } = classifyRunOutcome(result, logContent)
+            tryEmitNotification({
+              kind,
+              repo: result.repo,
+              issue: result.issue,
+              detail,
+              dedupeKey: `run:${kind}:${result.repo.toLowerCase()}#${result.issue}:${result.logPath}`,
+              timestamp: now().toISOString(),
+              webBaseUrl: options.webBaseUrl,
+              secrets,
+            })
+          }
+          return result
+        },
+        (error: unknown) => {
+          const message = formatRedactedError(error)
+          options.logger?.error(
+            `Factory runner failed for ${request.repo}#${request.issue}: ${message}`,
           )
-          options.logger?.error(message)
-        }
-      })
-      .catch((error: unknown) => {
-        const message = formatRedactedError(error)
-        options.logger?.error(
-          `Factory runner failed for ${request.repo}#${request.issue}: ${message}`,
-        )
-      })
+          const timestamp = now().toISOString()
+          tryEmitNotification({
+            kind: 'run-blocked',
+            repo: request.repo,
+            issue: request.issue,
+            detail: message,
+            dedupeKey: `run-error:${request.repo.toLowerCase()}#${request.issue}:${timestamp}`,
+            timestamp,
+            webBaseUrl: options.webBaseUrl,
+            secrets,
+          })
+          throw error
+        },
+      )
       .finally(() => {
-        activeRunPromises.delete(tracked)
-        status.activeRuns = activeRunPromises.size
+        activeRuns.delete(runToken)
+        status.activeRuns = activeRuns.size
         emitStatus()
       })
-
-    activeRunPromises.add(tracked)
-    status.activeRuns = activeRunPromises.size
-    emitStatus()
   }
 
   const runPollCycle = (): Promise<void> => {
@@ -245,6 +364,23 @@ export function createWatcher(options: CreateWatcherOptions): Watcher {
           break
         }
 
+        for (const item of pollResult.notifications ?? []) {
+          if (stopped || paused) {
+            break
+          }
+
+          tryEmitNotification({
+            kind: item.kind,
+            repo: item.repo,
+            issue: item.issue,
+            detail: item.summary,
+            dedupeKey: `source:${item.kind}:${item.repo.toLowerCase()}#${item.issue}:${item.commentId ?? item.timestamp}`,
+            timestamp: item.timestamp,
+            webBaseUrl: options.webBaseUrl,
+            secrets,
+          })
+        }
+
         for (const event of pollResult.events) {
           if (stopped || paused) {
             break
@@ -270,7 +406,7 @@ export function createWatcher(options: CreateWatcherOptions): Watcher {
 
           try {
             await dispatchEventIdempotently(options.store, event, async () => {
-              launchRun(request)
+              void launchRun(request).catch(() => {})
             })
           } catch (error) {
             const message = formatRedactedError(error)
@@ -427,6 +563,33 @@ export function createWatcher(options: CreateWatcherOptions): Watcher {
         active = false
         listeners.delete(listener)
       }
+    },
+
+    onNotification(listener: (notification: FactoryNotification) => void): () => void {
+      notificationListeners.add(listener)
+      let active = true
+      return () => {
+        if (!active) {
+          return
+        }
+        active = false
+        notificationListeners.delete(listener)
+      }
+    },
+
+    runNowForIssue(input: {
+      repo: string
+      issue: number
+      mode?: FactoryRunMode
+      replyBody?: string
+    }): Promise<FactoryRunResult> {
+      const request: FactoryRunRequest = {
+        repo: input.repo,
+        issue: input.issue,
+        mode: input.mode ?? 'start',
+        ...(input.replyBody !== undefined ? { replyBody: input.replyBody } : {}),
+      }
+      return launchRun(request)
     },
   }
 
