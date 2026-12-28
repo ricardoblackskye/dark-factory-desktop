@@ -5,11 +5,14 @@ import {
   buildTrayMenuDescriptors,
   escapeHtml,
   formatTrayTooltip,
+  formatWatchedReposLine,
   formatWatcherStateLabel,
   formatWatcherStatusLines,
   isLoginItemSupported,
+  parseAppFlags,
   parseSmokeFlags,
   renderSettingsHtml,
+  validateRunNowInput,
   type WatcherStatusSummary,
 } from '../src/shell.js'
 
@@ -378,7 +381,7 @@ describe('formatTrayTooltip', () => {
 })
 
 describe('buildTrayMenuDescriptors with watcherStatus', () => {
-  it('includes status lines and enabled Pause watching item when running', () => {
+  it('includes status lines and enabled action items when running', () => {
     const descriptors = buildTrayMenuDescriptors({
       appLabel: 'Dark Factory Desktop',
       openAtLogin: true,
@@ -392,6 +395,9 @@ describe('buildTrayMenuDescriptors with watcherStatus', () => {
       { type: 'normal', label: 'Last poll: 2026-12-28T17:00:00.000Z', enabled: false },
       { type: 'separator' },
       { type: 'normal', id: 'toggle-pause', label: 'Pause watching', enabled: true },
+      { type: 'normal', id: 'run-now', label: 'Run now…', enabled: true },
+      { type: 'normal', id: 'open-logs', label: 'Open logs', enabled: true },
+      { type: 'normal', id: 'open-config', label: 'Open config', enabled: true },
       { type: 'separator' },
       {
         type: 'checkbox',
@@ -580,5 +586,320 @@ describe('renderSettingsHtml with watcherStatus', () => {
 
     expect(html).toContain('<dt>Last error</dt>')
     expect(html).toContain('<dd>None</dd>')
+  })
+})
+
+describe('formatWatchedReposLine', () => {
+  it('returns null when repos are omitted, empty, or whitespace-only', () => {
+    expect(formatWatchedReposLine()).toBeNull()
+    expect(formatWatchedReposLine([])).toBeNull()
+    expect(formatWatchedReposLine(['', '   ', '\t'])).toBeNull()
+  })
+
+  it('joins up to three trimmed non-empty repos with commas', () => {
+    expect(formatWatchedReposLine([' owner/a '])).toBe('owner/a')
+    expect(formatWatchedReposLine(['owner/a', '  ', 'owner/b'])).toBe('owner/a, owner/b')
+    expect(formatWatchedReposLine(['owner/a', 'owner/b', 'owner/c'])).toBe(
+      'owner/a, owner/b, owner/c',
+    )
+  })
+
+  it('truncates lists longer than three repos with (+N more)', () => {
+    expect(formatWatchedReposLine(['owner/a', 'owner/b', 'owner/c', 'owner/d'])).toBe(
+      'owner/a, owner/b (+2 more)',
+    )
+    expect(formatWatchedReposLine(['owner/a', 'owner/b', 'owner/c', 'owner/d', 'owner/e'])).toBe(
+      'owner/a, owner/b (+3 more)',
+    )
+  })
+})
+
+describe('formatWatcherStatusLines with watchedRepos', () => {
+  it('places Watched repos right after Last poll when repos are provided', () => {
+    expect(
+      formatWatcherStatusLines(
+        makeWatcherStatus({
+          state: 'rate-limited',
+          watchedRepos: ['acme/alpha', 'acme/beta'],
+          rateLimit: {
+            limited: true,
+            retryAfterMs: 30_000,
+            resetAt: '2026-12-28T17:01:00.000Z',
+          },
+          lastError: 'Temporary failure',
+        }),
+      ),
+    ).toEqual([
+      'Status: Rate limited',
+      'Last poll: 2026-12-28T17:00:00.000Z',
+      'Watched repos: acme/alpha, acme/beta',
+      'Rate limit: Limited until 2026-12-28T17:01:00.000Z',
+      'Last error: Temporary failure',
+    ])
+  })
+
+  it('omits Watched repos when watchedRepos is empty', () => {
+    expect(formatWatcherStatusLines(makeWatcherStatus({ watchedRepos: [] }))).toEqual([
+      'Status: Running',
+      'Last poll: 2026-12-28T17:00:00.000Z',
+    ])
+  })
+})
+
+describe('buildTrayMenuDescriptors run-now / open-logs / open-config states', () => {
+  it('enables run-now for idle, running, paused, backing-off, and rate-limited states', () => {
+    for (const state of ['idle', 'running', 'paused', 'backing-off', 'rate-limited'] as const) {
+      const descriptors = buildTrayMenuDescriptors({
+        appLabel: 'Dark Factory Desktop',
+        openAtLogin: false,
+        loginItemSupported: true,
+        watcherStatus: makeWatcherStatus({ state }),
+      })
+
+      expect(descriptors).toContainEqual({
+        type: 'normal',
+        id: 'run-now',
+        label: 'Run now…',
+        enabled: true,
+      })
+      expect(descriptors).toContainEqual({
+        type: 'normal',
+        id: 'open-logs',
+        label: 'Open logs',
+        enabled: true,
+      })
+      expect(descriptors).toContainEqual({
+        type: 'normal',
+        id: 'open-config',
+        label: 'Open config',
+        enabled: true,
+      })
+    }
+  })
+
+  it('disables run-now when not-configured or stopped while keeping open-logs and open-config enabled', () => {
+    for (const state of ['not-configured', 'stopped'] as const) {
+      const descriptors = buildTrayMenuDescriptors({
+        appLabel: 'Dark Factory Desktop',
+        openAtLogin: false,
+        loginItemSupported: true,
+        watcherStatus: makeWatcherStatus({ state, lastPollAt: null }),
+      })
+
+      expect(descriptors).toContainEqual({
+        type: 'normal',
+        id: 'run-now',
+        label: 'Run now…',
+        enabled: false,
+      })
+      expect(descriptors).toContainEqual({
+        type: 'normal',
+        id: 'open-logs',
+        label: 'Open logs',
+        enabled: true,
+      })
+      expect(descriptors).toContainEqual({
+        type: 'normal',
+        id: 'open-config',
+        label: 'Open config',
+        enabled: true,
+      })
+    }
+  })
+})
+
+describe('validateRunNowInput', () => {
+  it('accepts valid start input with numeric issue and defaults mode to start', () => {
+    expect(validateRunNowInput({ repo: ' acme/widget ', issue: 42 })).toEqual({
+      ok: true,
+      request: {
+        repo: 'acme/widget',
+        issue: 42,
+        mode: 'start',
+      },
+    })
+  })
+
+  it('accepts valid start input with digit-only string issue and ignores whitespace-only replyBody', () => {
+    expect(
+      validateRunNowInput({
+        repo: 'acme/widget.js',
+        issue: ' 105 ',
+        mode: 'start',
+        replyBody: '   ',
+      }),
+    ).toEqual({
+      ok: true,
+      request: {
+        repo: 'acme/widget.js',
+        issue: 105,
+        mode: 'start',
+      },
+    })
+  })
+
+  it('accepts valid resume input with and without replyBody', () => {
+    expect(
+      validateRunNowInput({
+        repo: 'acme/widget',
+        issue: 7,
+        mode: 'resume',
+        replyBody: '  Use SQLite  ',
+      }),
+    ).toEqual({
+      ok: true,
+      request: {
+        repo: 'acme/widget',
+        issue: 7,
+        mode: 'resume',
+        replyBody: 'Use SQLite',
+      },
+    })
+
+    expect(
+      validateRunNowInput({
+        repo: 'acme/widget',
+        issue: '7',
+        mode: 'resume',
+        replyBody: '   ',
+      }),
+    ).toEqual({
+      ok: true,
+      request: {
+        repo: 'acme/widget',
+        issue: 7,
+        mode: 'resume',
+      },
+    })
+  })
+
+  it('rejects invalid repository identifiers and path traversal segments', () => {
+    for (const repo of [
+      '',
+      '   ',
+      'only-owner',
+      'a/b/c',
+      '../repo',
+      'owner/..',
+      './repo',
+      'owner/.',
+      'owner/repo with space',
+      123,
+      null,
+    ]) {
+      const result = validateRunNowInput({ repo, issue: 1 })
+      expect(result.ok).toBe(false)
+    }
+  })
+
+  it('rejects invalid issue numbers', () => {
+    for (const issue of [
+      0,
+      -5,
+      1.5,
+      Number.NaN,
+      Number.POSITIVE_INFINITY,
+      Number.MAX_SAFE_INTEGER + 1,
+      '',
+      '0',
+      '-1',
+      '12abc',
+      '1e3',
+      '9999999999999999999999999',
+      null,
+      undefined,
+    ]) {
+      const result = validateRunNowInput({ repo: 'acme/widget', issue })
+      expect(result.ok).toBe(false)
+    }
+  })
+
+  it('rejects invalid mode values', () => {
+    for (const mode of ['restart', '', 123, null]) {
+      const result = validateRunNowInput({ repo: 'acme/widget', issue: 1, mode })
+      expect(result.ok).toBe(false)
+    }
+  })
+
+  it('rejects non-empty replyBody on start runs', () => {
+    expect(
+      validateRunNowInput({
+        repo: 'acme/widget',
+        issue: 12,
+        mode: 'start',
+        replyBody: 'Answer text',
+      }),
+    ).toEqual({
+      ok: false,
+      error: 'Reply body is only valid for resume runs.',
+    })
+  })
+
+  it('rejects non-string replyBody values', () => {
+    const result = validateRunNowInput({
+      repo: 'acme/widget',
+      issue: 12,
+      mode: 'resume',
+      replyBody: 42,
+    })
+    expect(result.ok).toBe(false)
+  })
+})
+
+describe('parseAppFlags', () => {
+  it('returns default flags when argv has no matching flags', () => {
+    expect(parseAppFlags([])).toEqual({
+      smoke: false,
+      uiTest: false,
+      screenshotPath: null,
+    })
+    expect(parseAppFlags(['electron', '.'])).toEqual({
+      smoke: false,
+      uiTest: false,
+      screenshotPath: null,
+    })
+  })
+
+  it('parses --smoke, --ui-test, and --screenshot=<path>', () => {
+    expect(
+      parseAppFlags(['electron', '.', '--smoke', '--ui-test', '--screenshot= docs/panel.png ']),
+    ).toEqual({
+      smoke: true,
+      uiTest: true,
+      screenshotPath: 'docs/panel.png',
+    })
+  })
+
+  it('parses --screenshot <path> as separate arguments', () => {
+    expect(
+      parseAppFlags(['electron', '.', '--ui-test', '--screenshot', ' docs/screenshots/panel.png ']),
+    ).toEqual({
+      smoke: false,
+      uiTest: true,
+      screenshotPath: 'docs/screenshots/panel.png',
+    })
+  })
+
+  it('returns null screenshotPath when --screenshot value is missing, blank, or another flag', () => {
+    expect(parseAppFlags(['--screenshot='])).toEqual({
+      smoke: false,
+      uiTest: false,
+      screenshotPath: null,
+    })
+    expect(parseAppFlags(['--screenshot=   '])).toEqual({
+      smoke: false,
+      uiTest: false,
+      screenshotPath: null,
+    })
+    expect(parseAppFlags(['--screenshot'])).toEqual({
+      smoke: false,
+      uiTest: false,
+      screenshotPath: null,
+    })
+    expect(parseAppFlags(['--screenshot', '--ui-test'])).toEqual({
+      smoke: false,
+      uiTest: true,
+      screenshotPath: null,
+    })
   })
 })
