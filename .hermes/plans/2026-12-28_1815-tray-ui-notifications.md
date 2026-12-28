@@ -3,7 +3,7 @@
 - **Issue:** ricardoblackskye/dark-factory-desktop#9 (parent epic #1)
 - **Branch:** `feat/9-tray-ui-notifications`
 - **Date:** 2026-12-28
-- **Status:** plan — awaiting review
+- **Status:** implemented
 
 ## Goal
 

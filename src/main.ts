@@ -583,13 +583,6 @@ async function runUiTestMode(logger: SafeLogger): Promise<void> {
 
     console.log('UI_TEST_READY')
 
-    if (screenshotPath) {
-      mkdirSync(path.dirname(screenshotPath), { recursive: true })
-      const image = await win.webContents.capturePage()
-      writeFileSync(screenshotPath, image.toPNG())
-      console.log(`UI_TEST_SCREENSHOT_SAVED ${screenshotPath}`)
-    }
-
     await win.webContents.executeJavaScript(`(async () => {
       const waitFor = async (predicate, label, timeoutMs = 5000) => {
         const deadline = Date.now() + timeoutMs
@@ -624,6 +617,42 @@ async function runUiTestMode(logger: SafeLogger): Promise<void> {
       }
     })()`)
     console.log('UI_TEST_DOM_VERIFIED')
+
+    if (screenshotPath) {
+      if (win.isMinimized()) {
+        win.restore()
+      }
+      win.show()
+      win.moveTop()
+      await win.webContents.executeJavaScript(
+        'new Promise((resolve) => requestAnimationFrame(() => requestAnimationFrame(resolve)))',
+      )
+      mkdirSync(path.dirname(screenshotPath), { recursive: true })
+      let capturedPng: Buffer | null = null
+      let lastCaptureError: unknown
+      for (let attempt = 1; attempt <= 5; attempt += 1) {
+        try {
+          const image = await win.webContents.capturePage()
+          if (!image.isEmpty()) {
+            capturedPng = image.toPNG()
+            break
+          }
+          lastCaptureError = new Error('Captured screenshot image was empty')
+        } catch (captureError) {
+          lastCaptureError = captureError
+        }
+        if (attempt < 5) {
+          await new Promise((resolve) => setTimeout(resolve, 250))
+        }
+      }
+      if (!capturedPng) {
+        throw lastCaptureError instanceof Error
+          ? lastCaptureError
+          : new Error(String(lastCaptureError ?? 'Failed to capture screenshot'))
+      }
+      writeFileSync(screenshotPath, capturedPng)
+      console.log(`UI_TEST_SCREENSHOT_SAVED ${screenshotPath}`)
+    }
 
     await win.webContents.executeJavaScript(`(async () => {
       const waitFor = async (predicate, label, timeoutMs = 5000) => {

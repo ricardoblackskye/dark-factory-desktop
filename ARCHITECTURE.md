@@ -4,7 +4,8 @@
 (`agent-eve`) with the remote issue boards. This document is **the plan the repository is built
 to**; the baseline (`#2`), the Electron app shell & tray skeleton (`#3`), the configuration model &
 OS keychain credentials (`#4`), the Factory runner contract (`#5`), the GitHub source adapter (`#6`),
-the local state store (`#7`), and the watcher core (`#8`) are implemented.
+the local state store (`#7`), the watcher core (`#8`), and the Tray UI, notifications & manual
+controls (`#9`) are implemented.
 
 ## The boundary
 
@@ -27,7 +28,7 @@ The app decides nothing. It notices what a human did and asks the Factory to act
 | GitHub source adapter                            | #6    | implemented                                                  |
 | Local state store — idempotency on comment id    | #7    | implemented                                                  |
 | Watcher core — polling scheduler, backoff        | #8    | implemented                                                  |
-| Tray UI + notifications                          | #9    | planned                                                      |
+| Tray UI + notifications                          | #9    | implemented                                                  |
 | Test suite — fixtures, fake GitHub, end-to-end   | #10   | planned                                                      |
 
 ## Event flow
@@ -69,13 +70,23 @@ agent-eve (classifies approval / revision, runs the step, writes the ledger)
 - `src/factory-runner.ts` — local `agent-eve` runner adapter (`createFactoryRunner`,
   `validateAgentEvePath`, `buildFactoryArgs`, `resolveSpawnCommand`, `buildRunLogPath`, per-reply
   `0600` answer file, redacted run logs, per-`repo#issue` concurrency guard)
-- `src/shell.ts` — Electron-free pure helpers (tray menu descriptors with watcher status and
-  pause/resume toggle, escaped settings HTML with watcher status, login-item options, smoke flag
-  parsing)
-- `src/main.ts` — Electron main process (single-instance lock, system tray, watcher lifecycle and
-  pause/resume wiring, placeholder settings window, `--smoke` mode)
+- `src/notifications.ts` — notification model (`NotificationKind`, `FactoryNotification`),
+  `https://`-only URL safety (`buildIssueUrl`, `isSafeExternalIssueUrl`), run outcome
+  classification (`classifyRunOutcome`), bounded deduplication (`createNotificationDispatcher`), and
+  logs directory resolution (`resolveLogsDir`)
+- `src/shell.ts` — Electron-free pure helpers (tray menu descriptors with watcher status, watched
+  repos, pause/resume, run-now, open logs/config; `validateRunNowInput`; login-item options;
+  `--smoke` / `--ui-test` / `--screenshot` flag parsing)
+- `src/preload.cts` — minimal CommonJS preload (`dist/preload.cjs`) exposing `window.dfdApi` over
+  Electron's `contextBridge` with `sandbox: true` and `contextIsolation: true`
+- `src/main.ts` — Electron main process (single-instance lock, system tray, watcher lifecycle,
+  native OS notifications, validated IPC handlers, Control Panel window, `--smoke` and `--ui-test`
+  modes)
 - `assets/tray-icon.png` — 32×32 PNG tray icon
+- `assets/panel.html` & `assets/panel.js` — Control Panel window UI with strict Content Security
+  Policy
 - `scripts/smoke-electron.mjs` — Electron smoke test harness (`npm run smoke`)
+- `scripts/ui-test-electron.mjs` — Electron Control Panel UI & IPC test harness (`npm run test:ui`)
 
 ### Start at login
 
@@ -162,6 +173,24 @@ the OS app-data directory (overridable via `statePath` or `DFD_STATE_PATH`):
   subsequent polls.
 - **Electron tray & Settings wiring:** `src/main.ts` preserves `app.requestSingleInstanceLock()`,
   wires `createWatcher` on startup (skipped in `--smoke` mode, falling back gracefully when not
-  configured), syncs `WatcherStatus` into the tray menu/tooltip and Settings HTML via
+  configured), syncs `WatcherStatus` into the tray menu/tooltip and Control Panel via
   `src/shell.ts`, wires **Pause watching** / **Resume watching** to `pause()` / `resume()`, and
   calls `stop()` on `before-quit`.
+
+### Tray UI & notifications
+
+- **Notification pipeline (`src/notifications.ts`):** formats and deduplicates notifications for
+  `plan-ready`, `run-blocked`, `question`, and `done` (emitted from both `src/github-source.ts` and
+  `src/watcher.ts` via `classifyRunOutcome`), validates every click target with
+  `isSafeExternalIssueUrl` (`https://`-only) before calling `shell.openExternal`, and resolves the
+  logs directory via `resolveLogsDir` (`DFD_LOGS_DIR` or OS app-data `logs`).
+- **Isolated Control Panel & IPC (`src/preload.cts`, `assets/panel.html`, `assets/panel.js`):**
+  runs with `sandbox: true`, `contextIsolation: true`, `nodeIntegration: false`, and a strict
+  Content Security Policy. `src/main.ts` verifies the IPC sender (`assertControlPanelSender`) and
+  validates all payloads (`validateRunNowInput`, `isSafeExternalIssueUrl`) on every channel
+  (`dfd:get-snapshot`, `dfd:toggle-pause`, `dfd:run-now`, `dfd:open-logs`, `dfd:open-config`,
+  `dfd:open-issue-url`).
+- **Automated UI verification (`npm run test:ui`):** `scripts/ui-test-electron.mjs` launches
+  Electron in offline `--ui-test` mode with deterministic fixtures, asserts the rendered Control
+  Panel DOM, exercises pause/resume and Run Now through the real IPC bridge, and supports
+  `--screenshot=<path>` via `webContents.capturePage()`.

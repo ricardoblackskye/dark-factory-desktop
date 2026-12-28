@@ -17,8 +17,8 @@ alternative — no manual CLI re-run and no inbound tunnel.
 
 **In progress** — the repository baseline (#2), the Electron app shell & tray skeleton (#3), the
 configuration model & OS keychain credentials (#4), the Factory runner contract (#5), the GitHub
-source adapter (#6), the local state store (#7), and the watcher core (#8) are in place. Remaining
-components are tracked in epic
+source adapter (#6), the local state store (#7), the watcher core (#8), and the Tray UI,
+notifications & manual controls (#9) are in place. Remaining components are tracked in epic
 [#1](https://github.com/ricardoblackskye/dark-factory-desktop/issues/1).
 
 ## Requirements
@@ -47,6 +47,7 @@ npm run smoke    # build and run the Electron headless smoke test
 | `npm run build`         | compile `src/` to `dist/`                                                                          |
 | `npm start`             | launch the compiled Electron tray app (`electron .`)                                               |
 | `npm run smoke`         | build and run the Electron headless smoke test                                                     |
+| `npm run test:ui`       | build and run the Electron Control Panel UI & IPC test                                             |
 | `npm test`              | run the Vitest suite                                                                               |
 | `npm run test:coverage` | run the suite with coverage                                                                        |
 | `npm run lint`          | ESLint                                                                                             |
@@ -181,6 +182,22 @@ state store and `FactoryRunner`:
   limit) and the **Pause watching** / **Resume watching** toggle into the tray menu, tooltip, and
   Settings window via `src/shell.ts`.
 
+## Tray UI, notifications & manual controls
+
+`dark-factory-desktop` exposes live status, manual actions, and native OS notifications directly
+from the system tray and Control Panel window:
+
+- **Tray menu status & manual controls:** shows `Status`, `Last poll`, `Watched repos`,
+  `Rate limit`, and `Last error`, alongside `Pause watching` / `Resume watching`, `Run now…`
+  (focuses the Control Panel's Run Now form), `Open logs`, `Open config`, `Start at login`,
+  `Settings…`, and `Quit`.
+- **Native OS notifications:** fires desktop notifications for all four Factory outcomes —
+  **plan ready / awaiting approval**, **run blocked**, **a question**, and **done**. Clicking a
+  notification validates the GitHub issue URL (`https://`-only) and opens the issue in your default
+  browser.
+
+![Dark Factory Desktop Control Panel](docs/screenshots/control-panel.png)
+
 ## Environment variables
 
 See [`.env.example`](.env.example).
@@ -189,6 +206,7 @@ See [`.env.example`](.env.example).
 | :----------------- | :-------------------------------------------------------------------------------------------------------------------- |
 | `DFD_CONFIG_PATH`  | Optional override for the path to `dark-factory-desktop.config.json` (defaults to the OS app-config directory).       |
 | `DFD_STATE_PATH`   | Optional override for the path to `dark-factory-desktop.state.json` (defaults to the OS app-data directory).          |
+| `DFD_LOGS_DIR`     | Optional override for the Factory run logs directory (defaults to the OS app-data `logs` directory).                  |
 | `DFD_GITHUB_TOKEN` | Optional GitHub PAT for non-interactive `npm run setup` (verified against `GET /user` and stored in the OS keychain). |
 
 ## Start at login
@@ -211,7 +229,7 @@ The tray menu includes a **Start at login** checkbox backed by Electron's
 .hermes/plans/        one plan per issue (YYYY-MM-DD_HHMM-<slug>.md)
 assets/               tray icon
 docs/                 architecture, testing, ADRs
-scripts/              Electron smoke test and PR reviewer
+scripts/              Electron smoke & UI tests and PR reviewer
 src/                  application code
 tests/                Vitest unit tests
 ```
