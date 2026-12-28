@@ -17,7 +17,7 @@ alternative — no manual CLI re-run and no inbound tunnel.
 
 **In progress** — the repository baseline (#2), the Electron app shell & tray skeleton (#3), the
 configuration model & OS keychain credentials (#4), the Factory runner contract (#5), the GitHub
-source adapter (#6), and the local state store (#7) are in place. The watcher and remaining
+source adapter (#6), the local state store (#7), and the watcher core (#8) are in place. Remaining
 components are tracked in epic
 [#1](https://github.com/ricardoblackskye/dark-factory-desktop/issues/1).
 
@@ -162,6 +162,24 @@ invoke the Factory runner twice:
 - **Mark-on-invoke & startup logging:** `dispatchEventIdempotently` records the event before
   invoking the runner (`agent-eve`'s ledger remains the backstop), and the resolved state path is
   logged at startup.
+
+## Watcher core
+
+`src/watcher.ts` runs the background polling loop that connects `IssueSource` events to the local
+state store and `FactoryRunner`:
+
+- **Non-overlapping polling:** schedules polls via recursive `setTimeout` with an in-flight guard
+  (configurable interval, default 30 s) so polls never overlap even if a cycle runs long.
+- **Backoff & rate limits:** applies exponential backoff on 5xx and network errors (resetting on a
+  clean poll) and honors rate-limit `Retry-After` delays without inflating error counts.
+- **Offline resilience:** catches network/poll failures without crashing, surfaces a redacted error
+  status, and recovers automatically when the network returns.
+- **Busy-aware idempotent dispatch & lifecycle:** checks the state store and `FactoryRunner` busy
+  state before dispatching non-blocking runs, and exposes `pause()`, `resume()`, and `stop()`.
+- **Single-instance & tray/Settings status:** `src/main.ts` enforces a single instance via
+  `app.requestSingleInstanceLock()` and wires watcher status (state, last poll, last error, rate
+  limit) and the **Pause watching** / **Resume watching** toggle into the tray menu, tooltip, and
+  Settings window via `src/shell.ts`.
 
 ## Environment variables
 
