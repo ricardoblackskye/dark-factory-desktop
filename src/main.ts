@@ -1,40 +1,60 @@
-import { existsSync } from 'node:fs'
+import { existsSync, mkdirSync, writeFileSync } from 'node:fs'
 import path from 'node:path'
 
 import {
   app,
   BrowserWindow,
+  ipcMain,
   Menu,
   nativeImage,
+  Notification,
+  shell,
   Tray,
+  type IpcMainInvokeEvent,
   type MenuItemConstructorOptions,
 } from 'electron'
 
-import { loadConfig } from './config.js'
-import { createFactoryRunner } from './factory-runner.js'
+import { loadConfig, resolveConfigPath } from './config.js'
+import { createFactoryRunner, type FactoryRunner } from './factory-runner.js'
 import { createGitHubSource } from './github-source.js'
 import { APP_VERSION, describeApp } from './index.js'
 import { createKeyringSecretStore } from './keychain.js'
 import { createSafeLogger, redactSecrets, type SafeLogger } from './logger.js'
+import {
+  createNotificationDispatcher,
+  formatNotification,
+  isSafeExternalIssueUrl,
+  resolveLogsDir,
+  type FactoryNotification,
+  type NotificationDispatcher,
+} from './notifications.js'
 import {
   buildLoginItemQuery,
   buildLoginItemSettings,
   buildTrayMenuDescriptors,
   formatTrayTooltip,
   isLoginItemSupported,
-  parseSmokeFlags,
-  renderSettingsHtml,
+  parseAppFlags,
+  validateRunNowInput,
+  type ControlPanelSnapshot,
   type TrayMenuItemDescriptor,
   type WatcherStatusSummary,
 } from './shell.js'
 import { createStateStore, resolveStatePath } from './state-store.js'
 import { createWatcher, DEFAULT_MAX_BACKOFF_MS, type Watcher } from './watcher.js'
 
-const { smoke } = parseSmokeFlags(process.argv)
+const { smoke, uiTest, screenshotPath } = parseAppFlags(process.argv)
+const logsDir = resolveLogsDir()
+const configPath = resolveConfigPath()
 
 let tray: Tray | null = null
 let settingsWindow: BrowserWindow | null = null
 let watcher: Watcher | null = null
+let activeRunner: FactoryRunner | null = null
+let appLogger: SafeLogger | null = null
+let watchedRepos: string[] = []
+let notificationDispatcher: NotificationDispatcher | null = null
+let uiTestPaused = false
 let isQuitting = false
 let lastRenderedUiKey: string | null = null
 let watcherStatus: WatcherStatusSummary = {
@@ -42,6 +62,18 @@ let watcherStatus: WatcherStatusSummary = {
   lastPollAt: null,
   lastError: null,
   rateLimit: { limited: false, retryAfterMs: null, resetAt: null },
+}
+
+function showNativeNotification(notification: FactoryNotification, onClick: () => void): void {
+  if (!Notification.isSupported()) {
+    return
+  }
+  const nativeNotification = new Notification({
+    title: notification.title,
+    body: notification.body,
+  })
+  nativeNotification.on('click', onClick)
+  nativeNotification.show()
 }
 
 function loginItemContext() {
@@ -60,24 +92,41 @@ function getOpenAtLogin(): boolean {
   return app.getLoginItemSettings(buildLoginItemQuery(loginItemContext())).openAtLogin
 }
 
-function buildSettingsDataUrl(): string {
-  const html = renderSettingsHtml({
+function currentWatcherStatusSummary(): WatcherStatusSummary {
+  return {
+    ...watcherStatus,
+    rateLimit: { ...watcherStatus.rateLimit },
+    watchedRepos: [...watchedRepos],
+    recentNotifications: notificationDispatcher?.getRecent() ?? [],
+  }
+}
+
+function buildControlPanelSnapshot(): ControlPanelSnapshot {
+  return {
     appLabel: describeApp(),
     version: APP_VERSION,
     openAtLogin: getOpenAtLogin(),
     loginItemSupported: isLoginItemSupported(process.platform),
-    watcherStatus,
-  })
-  return `data:text/html;charset=utf-8,${encodeURIComponent(html)}`
+    watcherStatus: currentWatcherStatusSummary(),
+    configPath,
+    logsDir,
+  }
 }
 
 function buildRenderedUiKey(): string {
+  const summary = currentWatcherStatusSummary()
+  const recent = summary.recentNotifications ?? []
+  const latest = recent[0]
   return JSON.stringify({
-    state: watcherStatus.state,
-    lastPollAt: watcherStatus.lastPollAt,
-    lastError: watcherStatus.lastError,
-    consecutiveErrors: watcherStatus.consecutiveErrors ?? 0,
-    rateLimit: watcherStatus.rateLimit,
+    state: summary.state,
+    lastPollAt: summary.lastPollAt,
+    lastError: summary.lastError,
+    consecutiveErrors: summary.consecutiveErrors ?? 0,
+    rateLimit: summary.rateLimit,
+    watchedRepos: summary.watchedRepos ?? [],
+    recentNotificationsCount: recent.length,
+    latestNotificationTimestamp: latest?.timestamp ?? null,
+    latestNotificationTitle: latest?.title ?? null,
     openAtLogin: getOpenAtLogin(),
   })
 }
@@ -91,10 +140,11 @@ function refreshWatcherUi(): void {
     return
   }
   lastRenderedUiKey = uiKey
-  tray?.setToolTip(formatTrayTooltip(describeApp(), watcherStatus))
+  const summary = currentWatcherStatusSummary()
+  tray?.setToolTip(formatTrayTooltip(describeApp(), summary))
   refreshTrayMenu()
   if (settingsWindow && !settingsWindow.isDestroyed()) {
-    void settingsWindow.loadURL(buildSettingsDataUrl())
+    settingsWindow.webContents.send('dfd:state-updated', buildControlPanelSnapshot())
   }
 }
 
@@ -104,6 +154,53 @@ function setOpenAtLogin(openAtLogin: boolean): void {
   }
   app.setLoginItemSettings(buildLoginItemSettings({ ...loginItemContext(), openAtLogin }))
   refreshWatcherUi()
+}
+
+function toggleWatcherPause(): void {
+  if (uiTest) {
+    uiTestPaused = !uiTestPaused
+    watcherStatus = {
+      ...watcherStatus,
+      state: uiTestPaused ? 'paused' : 'running',
+    }
+    console.log(uiTestPaused ? 'UI_TEST_PAUSED' : 'UI_TEST_RESUMED')
+    refreshWatcherUi()
+    return
+  }
+
+  if (!watcher) {
+    return
+  }
+  if (watcher.getStatus().state === 'paused') {
+    watcher.resume()
+  } else {
+    watcher.pause()
+  }
+}
+
+async function handleOpenLogs(): Promise<{ ok: boolean; path: string; error?: string }> {
+  mkdirSync(logsDir, { recursive: true })
+  if (uiTest) {
+    console.log('UI_TEST_OPEN_LOGS')
+    return { ok: true, path: logsDir }
+  }
+  const err = await shell.openPath(logsDir)
+  return { ok: err === '', path: logsDir, ...(err ? { error: err } : {}) }
+}
+
+async function handleOpenConfig(): Promise<{ ok: boolean; path: string; error?: string }> {
+  if (uiTest) {
+    console.log('UI_TEST_OPEN_CONFIG')
+    return { ok: true, path: configPath }
+  }
+  if (existsSync(configPath)) {
+    const err = await shell.openPath(configPath)
+    return { ok: err === '', path: configPath, ...(err ? { error: err } : {}) }
+  }
+  const configDir = path.dirname(configPath)
+  mkdirSync(configDir, { recursive: true })
+  const err = await shell.openPath(configDir)
+  return { ok: err === '', path: configDir, ...(err ? { error: err } : {}) }
 }
 
 function toMenuItem(descriptor: TrayMenuItemDescriptor): MenuItemConstructorOptions {
@@ -137,14 +234,40 @@ function toMenuItem(descriptor: TrayMenuItemDescriptor): MenuItemConstructorOpti
       label: descriptor.label,
       enabled: descriptor.enabled,
       click: () => {
-        if (!watcher) {
-          return
-        }
-        if (watcher.getStatus().state === 'paused') {
-          watcher.resume()
-        } else {
-          watcher.pause()
-        }
+        toggleWatcherPause()
+      },
+    }
+  }
+
+  if (descriptor.id === 'run-now') {
+    return {
+      type: 'normal',
+      label: descriptor.label,
+      enabled: descriptor.enabled,
+      click: () => {
+        openSettingsWindow({ focusRunNow: true })
+      },
+    }
+  }
+
+  if (descriptor.id === 'open-logs') {
+    return {
+      type: 'normal',
+      label: descriptor.label,
+      enabled: descriptor.enabled,
+      click: () => {
+        void handleOpenLogs()
+      },
+    }
+  }
+
+  if (descriptor.id === 'open-config') {
+    return {
+      type: 'normal',
+      label: descriptor.label,
+      enabled: descriptor.enabled,
+      click: () => {
+        void handleOpenConfig()
       },
     }
   }
@@ -173,37 +296,157 @@ function refreshTrayMenu(): void {
     appLabel: describeApp(),
     openAtLogin: getOpenAtLogin(),
     loginItemSupported: isLoginItemSupported(process.platform),
-    watcherStatus,
+    watcherStatus: currentWatcherStatusSummary(),
   })
   const template = descriptors.map(toMenuItem)
   tray?.setContextMenu(Menu.buildFromTemplate(template))
 }
 
-function openSettingsWindow(): void {
+function openSettingsWindow(options?: { focusRunNow?: boolean }): BrowserWindow {
   if (settingsWindow && !settingsWindow.isDestroyed()) {
     if (settingsWindow.isMinimized()) {
       settingsWindow.restore()
     }
     settingsWindow.show()
     settingsWindow.focus()
-    return
+    if (options?.focusRunNow) {
+      settingsWindow.webContents.send('dfd:focus-run-now')
+    }
+    return settingsWindow
   }
 
-  settingsWindow = new BrowserWindow({
-    width: 480,
-    height: 360,
-    resizable: false,
+  const win = new BrowserWindow({
+    width: 560,
+    height: 680,
+    minWidth: 460,
+    minHeight: 540,
+    resizable: true,
     title: describeApp(),
     webPreferences: {
+      preload: path.join(app.getAppPath(), 'dist', 'preload.cjs'),
       contextIsolation: true,
       nodeIntegration: false,
       sandbox: true,
     },
   })
+  settingsWindow = win
 
-  void settingsWindow.loadURL(buildSettingsDataUrl())
-  settingsWindow.on('closed', () => {
-    settingsWindow = null
+  if (options?.focusRunNow) {
+    win.webContents.once('did-finish-load', () => {
+      if (!win.isDestroyed()) {
+        win.webContents.send('dfd:focus-run-now')
+      }
+    })
+  }
+
+  void win.loadFile(path.join(app.getAppPath(), 'assets', 'panel.html'))
+  win.on('closed', () => {
+    if (settingsWindow === win) {
+      settingsWindow = null
+    }
+  })
+
+  return win
+}
+
+function assertControlPanelSender(event: IpcMainInvokeEvent): void {
+  if (
+    !settingsWindow ||
+    settingsWindow.isDestroyed() ||
+    event.sender !== settingsWindow.webContents
+  ) {
+    throw new Error('Unauthorized IPC sender.')
+  }
+}
+
+function registerIpcHandlers(): void {
+  ipcMain.handle('dfd:get-snapshot', (event) => {
+    assertControlPanelSender(event)
+    return buildControlPanelSnapshot()
+  })
+
+  ipcMain.handle('dfd:toggle-pause', (event) => {
+    assertControlPanelSender(event)
+    toggleWatcherPause()
+    return buildControlPanelSnapshot()
+  })
+
+  ipcMain.handle('dfd:run-now', (event, rawInput: unknown) => {
+    assertControlPanelSender(event)
+    const input =
+      typeof rawInput === 'object' && rawInput !== null
+        ? (rawInput as {
+            repo?: unknown
+            issue?: unknown
+            mode?: unknown
+            replyBody?: unknown
+          })
+        : {}
+
+    const validated = validateRunNowInput({
+      repo: input.repo,
+      issue: input.issue,
+      mode: input.mode,
+      replyBody: input.replyBody,
+    })
+
+    if (!validated.ok) {
+      return { ok: false, message: validated.error }
+    }
+
+    const req = validated.request
+    if (uiTest) {
+      console.log(`UI_TEST_RUN_NOW ${req.repo}#${req.issue} ${req.mode}`)
+      return {
+        ok: true,
+        message: `Started ${req.mode} run for ${req.repo}#${req.issue}.`,
+      }
+    }
+
+    if (!watcher) {
+      return { ok: false, message: 'Watcher is not configured.' }
+    }
+
+    if (activeRunner?.isRunning(req.repo, req.issue)) {
+      return {
+        ok: false,
+        status: 'busy',
+        message: `A run is already in progress for ${req.repo}#${req.issue}.`,
+      }
+    }
+
+    void watcher.runNowForIssue(req).catch((err: unknown) => {
+      const message = err instanceof Error ? err.message : String(err)
+      appLogger?.error(`Manual run failed for ${req.repo}#${req.issue}: ${message}`)
+    })
+
+    return {
+      ok: true,
+      message: `Started ${req.mode} run for ${req.repo}#${req.issue}.`,
+    }
+  })
+
+  ipcMain.handle('dfd:open-logs', async (event) => {
+    assertControlPanelSender(event)
+    return handleOpenLogs()
+  })
+
+  ipcMain.handle('dfd:open-config', async (event) => {
+    assertControlPanelSender(event)
+    return handleOpenConfig()
+  })
+
+  ipcMain.handle('dfd:open-issue-url', async (event, url: unknown) => {
+    assertControlPanelSender(event)
+    if (typeof url !== 'string' || !isSafeExternalIssueUrl(url)) {
+      return { ok: false, error: 'Refused to open unsafe URL.' }
+    }
+    if (uiTest) {
+      console.log(`UI_TEST_OPEN_ISSUE_URL ${url}`)
+      return { ok: true }
+    }
+    await shell.openExternal(url)
+    return { ok: true }
   })
 }
 
@@ -242,7 +485,9 @@ async function startWatcher(logger: SafeLogger): Promise<void> {
     }
     const store = createStateStore({ statePath: config.statePath, logger })
     const source = createGitHubSource({ token })
-    const runner = createFactoryRunner({ config, secrets: tokenSecrets })
+    const runner = createFactoryRunner({ config, logsDir, secrets: tokenSecrets })
+    watchedRepos = [...config.watchedRepos]
+    activeRunner = runner
     const pollIntervalMs = config.pollIntervalSeconds * 1_000
     watcher = createWatcher({
       source,
@@ -258,6 +503,10 @@ async function startWatcher(logger: SafeLogger): Promise<void> {
       watcherStatus = nextStatus
       refreshWatcherUi()
     })
+    watcher.onNotification((notification) => {
+      notificationDispatcher?.notify(notification)
+      refreshWatcherUi()
+    })
     watcher.start()
   } catch (err: unknown) {
     const message = err instanceof Error ? err.message : String(err)
@@ -270,6 +519,170 @@ async function startWatcher(logger: SafeLogger): Promise<void> {
       rateLimit: { limited: false, retryAfterMs: null, resetAt: null },
     }
     refreshWatcherUi()
+  }
+}
+
+async function runUiTestMode(logger: SafeLogger): Promise<void> {
+  try {
+    watchedRepos = ['acme/widget', 'acme/api']
+    uiTestPaused = false
+    watcherStatus = {
+      state: 'running',
+      lastPollAt: '2026-12-28T18:00:00.000Z',
+      lastError: null,
+      rateLimit: { limited: false, retryAfterMs: null, resetAt: null },
+    }
+
+    notificationDispatcher = createNotificationDispatcher({
+      showNotification: () => {},
+      openExternal: (url) => shell.openExternal(url),
+      logger,
+    })
+
+    const fixtures = [
+      formatNotification({
+        kind: 'done',
+        repo: 'acme/widget',
+        issue: 39,
+        detail: 'Factory resume run finished cleanly.',
+        dedupeKey: 'ui-test:done:acme/widget#39',
+        timestamp: '2026-12-28T17:40:00.000Z',
+      }),
+      formatNotification({
+        kind: 'question',
+        repo: 'acme/api',
+        issue: 17,
+        detail: 'Which OAuth scope should be used for staging?',
+        dedupeKey: 'ui-test:question:acme/api#17',
+        timestamp: '2026-12-28T17:50:00.000Z',
+      }),
+      formatNotification({
+        kind: 'plan-ready',
+        repo: 'acme/widget',
+        issue: 42,
+        detail: 'Plan posted and awaiting approval.',
+        dedupeKey: 'ui-test:plan-ready:acme/widget#42',
+        timestamp: '2026-12-28T17:58:00.000Z',
+      }),
+    ]
+    for (const fixture of fixtures) {
+      notificationDispatcher.notify(fixture)
+    }
+
+    refreshWatcherUi()
+
+    const win = openSettingsWindow()
+    await new Promise<void>((resolve) => {
+      if (!win.webContents.isLoading()) {
+        resolve()
+        return
+      }
+      win.webContents.once('did-finish-load', () => resolve())
+    })
+    await new Promise((resolve) => setTimeout(resolve, 250))
+
+    console.log('UI_TEST_READY')
+
+    if (screenshotPath) {
+      mkdirSync(path.dirname(screenshotPath), { recursive: true })
+      const image = await win.webContents.capturePage()
+      writeFileSync(screenshotPath, image.toPNG())
+      console.log(`UI_TEST_SCREENSHOT_SAVED ${screenshotPath}`)
+    }
+
+    await win.webContents.executeJavaScript(`(async () => {
+      const waitFor = async (predicate, label, timeoutMs = 5000) => {
+        const deadline = Date.now() + timeoutMs
+        while (Date.now() < deadline) {
+          if (predicate()) return
+          await new Promise((resolve) => setTimeout(resolve, 25))
+        }
+        throw new Error('Timed out waiting for: ' + label)
+      }
+
+      if (!window.dfdApi) {
+        throw new Error('window.dfdApi is missing')
+      }
+
+      await waitFor(
+        () => document.getElementById('status-badge')?.textContent?.trim() === 'Running',
+        'initial Running status badge',
+      )
+
+      const watchedText = document.getElementById('watched-repos')?.textContent ?? ''
+      if (!watchedText.includes('acme/widget') || !watchedText.includes('acme/api')) {
+        throw new Error('Expected watched repos acme/widget and acme/api, got: ' + watchedText)
+      }
+
+      const notificationButtons = document.querySelectorAll('#notifications-list .notification-item')
+      if (notificationButtons.length !== 3) {
+        throw new Error('Expected 3 notification items, got: ' + notificationButtons.length)
+      }
+
+      if (!document.getElementById('open-logs-btn') || !document.getElementById('open-config-btn')) {
+        throw new Error('Missing open-logs-btn or open-config-btn')
+      }
+    })()`)
+    console.log('UI_TEST_DOM_VERIFIED')
+
+    await win.webContents.executeJavaScript(`(async () => {
+      const waitFor = async (predicate, label, timeoutMs = 5000) => {
+        const deadline = Date.now() + timeoutMs
+        while (Date.now() < deadline) {
+          if (predicate()) return
+          await new Promise((resolve) => setTimeout(resolve, 25))
+        }
+        throw new Error('Timed out waiting for: ' + label)
+      }
+
+      const toggleBtn = document.getElementById('toggle-pause-btn')
+      const badge = document.getElementById('status-badge')
+      if (!toggleBtn || !badge) {
+        throw new Error('Missing toggle-pause-btn or status-badge')
+      }
+
+      toggleBtn.click()
+      await waitFor(() => badge.textContent?.trim() === 'Paused', 'Paused status badge')
+
+      toggleBtn.click()
+      await waitFor(() => badge.textContent?.trim() === 'Running', 'Running status badge after resume')
+    })()`)
+    console.log('UI_TEST_TOGGLE_PAUSE_VERIFIED')
+
+    await win.webContents.executeJavaScript(`(async () => {
+      const waitFor = async (predicate, label, timeoutMs = 5000) => {
+        const deadline = Date.now() + timeoutMs
+        while (Date.now() < deadline) {
+          if (predicate()) return
+          await new Promise((resolve) => setTimeout(resolve, 25))
+        }
+        throw new Error('Timed out waiting for: ' + label)
+      }
+
+      const repoInput = document.getElementById('run-now-repo')
+      const issueInput = document.getElementById('run-now-issue')
+      const submitBtn = document.getElementById('run-now-submit')
+      const feedback = document.getElementById('run-now-feedback')
+      if (!repoInput || !issueInput || !submitBtn || !feedback) {
+        throw new Error('Missing run-now form controls')
+      }
+
+      repoInput.value = 'acme/widget'
+      issueInput.value = '42'
+      submitBtn.click()
+
+      await waitFor(
+        () => (feedback.textContent ?? '').includes('acme/widget#42'),
+        'run-now feedback for acme/widget#42',
+      )
+    })()`)
+    console.log('UI_TEST_RUN_NOW_VERIFIED')
+
+    console.log('UI_TEST_PASSED')
+    app.quit()
+  } catch (err: unknown) {
+    console.error(err)
+    app.exit(1)
   }
 }
 
@@ -320,6 +733,8 @@ if (!gotLock) {
   }
   app.quit()
 } else {
+  registerIpcHandlers()
+
   app.on('second-instance', () => {
     if (smoke) {
       console.log('SMOKE_SECOND_INSTANCE')
@@ -347,15 +762,23 @@ if (!gotLock) {
       }
 
       tray = new Tray(icon)
-      tray.setToolTip(formatTrayTooltip(describeApp(), watcherStatus))
+      tray.setToolTip(formatTrayTooltip(describeApp(), currentWatcherStatusSummary()))
       refreshTrayMenu()
 
       const logger = createSafeLogger()
+      appLogger = logger
+      notificationDispatcher = createNotificationDispatcher({
+        showNotification: showNativeNotification,
+        openExternal: (url) => shell.openExternal(url),
+        logger,
+      })
 
       if (smoke) {
         logger.info(`State store path: ${resolveStatePath()}`)
         console.log(`SMOKE_READY ${describeApp()}`)
         wireSmokeShutdown()
+      } else if (uiTest) {
+        await runUiTestMode(logger)
       } else {
         await startWatcher(logger)
       }
