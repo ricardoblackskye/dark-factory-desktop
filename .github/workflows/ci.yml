@@ -104,3 +104,11 @@ jobs:
           else
             xvfb-run -a npm run smoke
           fi
+
+      - name: Run Electron UI test
+        run: |
+          if command -v dbus-run-session >/dev/null 2>&1; then
+            dbus-run-session -- xvfb-run -a npm run test:ui
+          else
+            xvfb-run -a npm run test:ui
+          fi

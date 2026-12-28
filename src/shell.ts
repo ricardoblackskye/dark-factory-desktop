@@ -1,3 +1,5 @@
+import type { FactoryRunRequest } from './factory-runner.js'
+
 export interface LoginItemQueryOptions {
   platform: NodeJS.Platform
   isPackaged: boolean
@@ -12,6 +14,16 @@ export type LoginItemSettingsOptions = LoginItemQueryOptions & {
 export type TrayWatcherState =
   'not-configured' | 'idle' | 'running' | 'paused' | 'backing-off' | 'rate-limited' | 'stopped'
 
+export interface ControlPanelNotificationItem {
+  kind: 'plan-ready' | 'run-blocked' | 'question' | 'done'
+  repo: string
+  issue: number
+  title: string
+  body: string
+  url: string
+  timestamp: string
+}
+
 export interface WatcherStatusSummary {
   state: TrayWatcherState
   lastPollAt: string | null
@@ -22,6 +34,8 @@ export interface WatcherStatusSummary {
     retryAfterMs: number | null
     resetAt: string | null
   }
+  watchedRepos?: readonly string[]
+  recentNotifications?: readonly ControlPanelNotificationItem[]
 }
 
 export type TrayMenuItemDescriptor =
@@ -29,7 +43,24 @@ export type TrayMenuItemDescriptor =
   | { type: 'separator' }
   | { type: 'checkbox'; id: 'open-at-login'; label: string; checked: boolean; enabled: boolean }
   | { type: 'normal'; id: 'toggle-pause'; label: string; enabled: boolean }
+  | { type: 'normal'; id: 'run-now' | 'open-logs' | 'open-config'; label: string; enabled: boolean }
   | { type: 'normal'; id: 'settings' | 'quit'; label: string }
+
+export interface ControlPanelSnapshot {
+  appLabel: string
+  version: string
+  openAtLogin: boolean
+  loginItemSupported: boolean
+  watcherStatus: WatcherStatusSummary
+  configPath: string
+  logsDir: string
+}
+
+export type RunNowValidationResult =
+  { ok: true; request: FactoryRunRequest } | { ok: false; error: string }
+
+const REPO_PATTERN = /^[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+$/
+const DIGITS_PATTERN = /^\d+$/
 
 const HTML_ESCAPE_MAP = {
   '&': '&amp;',
@@ -104,11 +135,33 @@ function formatRateLimitText(rateLimit: WatcherStatusSummary['rateLimit']): stri
     : 'Limited'
 }
 
+export function formatWatchedReposLine(repos?: readonly string[]): string | null {
+  if (!repos || repos.length === 0) {
+    return null
+  }
+
+  const normalized = repos.map((repo) => repo.trim()).filter((repo) => repo.length > 0)
+  if (normalized.length === 0) {
+    return null
+  }
+
+  if (normalized.length <= 3) {
+    return normalized.join(', ')
+  }
+
+  return `${normalized[0]}, ${normalized[1]} (+${normalized.length - 2} more)`
+}
+
 export function formatWatcherStatusLines(status: WatcherStatusSummary): string[] {
   const lines: string[] = [
     `Status: ${formatWatcherStateLabel(status)}`,
     `Last poll: ${status.lastPollAt ?? 'Never'}`,
   ]
+
+  const watchedLine = formatWatchedReposLine(status.watchedRepos)
+  if (watchedLine !== null) {
+    lines.push(`Watched repos: ${watchedLine}`)
+  }
 
   if (status.rateLimit.limited) {
     lines.push(`Rate limit: ${formatRateLimitText(status.rateLimit)}`)
@@ -171,6 +224,8 @@ export function buildTrayMenuDescriptors(options: {
     options.watcherStatus.state === 'paused' ||
     options.watcherStatus.state === 'backing-off' ||
     options.watcherStatus.state === 'rate-limited'
+  const canRunNow =
+    options.watcherStatus.state !== 'not-configured' && options.watcherStatus.state !== 'stopped'
 
   return [
     { type: 'normal', label: options.appLabel, enabled: false },
@@ -181,6 +236,24 @@ export function buildTrayMenuDescriptors(options: {
       id: 'toggle-pause',
       label: isPaused ? 'Resume watching' : 'Pause watching',
       enabled: canToggle,
+    },
+    {
+      type: 'normal',
+      id: 'run-now',
+      label: 'Run now…',
+      enabled: canRunNow,
+    },
+    {
+      type: 'normal',
+      id: 'open-logs',
+      label: 'Open logs',
+      enabled: true,
+    },
+    {
+      type: 'normal',
+      id: 'open-config',
+      label: 'Open config',
+      enabled: true,
     },
     { type: 'separator' },
     ...baseTail,
@@ -261,6 +334,106 @@ export function renderSettingsHtml(options: {
 </html>`
 }
 
+export function validateRunNowInput(input: {
+  repo: unknown
+  issue: unknown
+  mode?: unknown
+  replyBody?: unknown
+}): RunNowValidationResult {
+  const trimmedRepo = typeof input.repo === 'string' ? input.repo.trim() : ''
+  const [owner, repoName] = trimmedRepo.split('/')
+  if (
+    !REPO_PATTERN.test(trimmedRepo) ||
+    owner === '.' ||
+    owner === '..' ||
+    repoName === '.' ||
+    repoName === '..'
+  ) {
+    return { ok: false, error: 'Repository must be in "owner/repo" format.' }
+  }
+
+  let issueNumber: number | null = null
+  if (typeof input.issue === 'number') {
+    if (Number.isSafeInteger(input.issue) && input.issue > 0) {
+      issueNumber = input.issue
+    }
+  } else if (typeof input.issue === 'string') {
+    const trimmedIssue = input.issue.trim()
+    if (DIGITS_PATTERN.test(trimmedIssue)) {
+      const parsed = Number(trimmedIssue)
+      if (Number.isSafeInteger(parsed) && parsed > 0) {
+        issueNumber = parsed
+      }
+    }
+  }
+
+  if (issueNumber === null) {
+    return { ok: false, error: 'Issue number must be a positive integer.' }
+  }
+
+  const mode = input.mode === undefined ? 'start' : input.mode
+  if (mode !== 'start' && mode !== 'resume') {
+    return { ok: false, error: 'Run mode must be "start" or "resume".' }
+  }
+
+  let trimmedReply: string | undefined
+  if (input.replyBody !== undefined) {
+    if (typeof input.replyBody !== 'string') {
+      return { ok: false, error: 'Reply body must be a string.' }
+    }
+    const candidate = input.replyBody.trim()
+    if (candidate.length > 0) {
+      if (mode === 'start') {
+        return { ok: false, error: 'Reply body is only valid for resume runs.' }
+      }
+      trimmedReply = candidate
+    }
+  }
+
+  return {
+    ok: true,
+    request: {
+      repo: trimmedRepo,
+      issue: issueNumber,
+      mode,
+      ...(trimmedReply !== undefined ? { replyBody: trimmedReply } : {}),
+    },
+  }
+}
+
+export function parseAppFlags(argv: readonly string[]): {
+  smoke: boolean
+  uiTest: boolean
+  screenshotPath: string | null
+} {
+  let screenshotPath: string | null = null
+
+  for (let i = 0; i < argv.length; i += 1) {
+    const arg = argv[i]
+    if (arg === '--screenshot') {
+      const next = argv[i + 1]
+      if (next !== undefined && !next.startsWith('--')) {
+        const trimmed = next.trim()
+        if (trimmed.length > 0) {
+          screenshotPath = trimmed
+        }
+        i += 1
+      }
+    } else if (arg.startsWith('--screenshot=')) {
+      const trimmed = arg.slice('--screenshot='.length).trim()
+      if (trimmed.length > 0) {
+        screenshotPath = trimmed
+      }
+    }
+  }
+
+  return {
+    smoke: argv.includes('--smoke'),
+    uiTest: argv.includes('--ui-test'),
+    screenshotPath,
+  }
+}
+
 export function parseSmokeFlags(argv: readonly string[]): { smoke: boolean } {
-  return { smoke: argv.includes('--smoke') }
+  return { smoke: parseAppFlags(argv).smoke }
 }

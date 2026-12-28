@@ -1,0 +1,485 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <meta
+      name="description"
+      content="Dark Factory Desktop watcher status, manual controls, and recent notifications."
+    />
+    <meta
+      http-equiv="Content-Security-Policy"
+      content="default-src 'none'; base-uri 'none'; form-action 'none'; style-src 'unsafe-inline'; script-src 'self'"
+    />
+    <title>Dark Factory Desktop</title>
+    <style>
+      [hidden] {
+        display: none !important;
+      }
+
+      :root {
+        color-scheme: light dark;
+        --bg: #f4f6f9;
+        --surface: #ffffff;
+        --surface-subtle: #f8fafc;
+        --border: #d8dee6;
+        --text: #111827;
+        --text-muted: #526071;
+        --accent: #2563eb;
+        --accent-hover: #1d4ed8;
+        --accent-text: #ffffff;
+        --pill-running-bg: #dcfce7;
+        --pill-running-fg: #166534;
+        --pill-paused-bg: #fef3c7;
+        --pill-paused-fg: #92400e;
+        --pill-warn-bg: #ffedd5;
+        --pill-warn-fg: #9a3412;
+        --pill-error-bg: #fee2e2;
+        --pill-error-fg: #991b1b;
+        --pill-muted-bg: #e5e7eb;
+        --pill-muted-fg: #374151;
+        --feedback-ok: #15803d;
+        --feedback-err: #b91c1c;
+        --shadow: 0 1px 2px rgba(15, 23, 42, 0.06);
+      }
+
+      @media (prefers-color-scheme: dark) {
+        :root {
+          --bg: #0f172a;
+          --surface: #1e293b;
+          --surface-subtle: #162033;
+          --border: #334155;
+          --text: #f1f5f9;
+          --text-muted: #94a3b8;
+          --accent: #3b82f6;
+          --accent-hover: #60a5fa;
+          --accent-text: #ffffff;
+          --pill-running-bg: #14532d;
+          --pill-running-fg: #bbf7d0;
+          --pill-paused-bg: #78350f;
+          --pill-paused-fg: #fde68a;
+          --pill-warn-bg: #7c2d12;
+          --pill-warn-fg: #fed7aa;
+          --pill-error-bg: #7f1d1d;
+          --pill-error-fg: #fecaca;
+          --pill-muted-bg: #334155;
+          --pill-muted-fg: #cbd5e1;
+          --feedback-ok: #4ade80;
+          --feedback-err: #f87171;
+          --shadow: 0 1px 3px rgba(0, 0, 0, 0.35);
+        }
+      }
+
+      * {
+        box-sizing: border-box;
+      }
+
+      body {
+        margin: 0;
+        padding: 16px;
+        background: var(--bg);
+        color: var(--text);
+        font-family:
+          system-ui,
+          -apple-system,
+          'Segoe UI',
+          Roboto,
+          sans-serif;
+        font-size: 13px;
+        line-height: 1.45;
+      }
+
+      .container {
+        max-width: 560px;
+        margin: 0 auto;
+        display: flex;
+        flex-direction: column;
+        gap: 12px;
+      }
+
+      .header {
+        display: flex;
+        align-items: center;
+        justify-content: space-between;
+        gap: 12px;
+      }
+
+      .title-group {
+        display: flex;
+        align-items: baseline;
+        gap: 8px;
+        min-width: 0;
+      }
+
+      h1 {
+        margin: 0;
+        font-size: 17px;
+        font-weight: 700;
+        letter-spacing: -0.01em;
+      }
+
+      .version {
+        font-size: 12px;
+        color: var(--text-muted);
+      }
+
+      .header-actions {
+        display: flex;
+        align-items: center;
+        gap: 8px;
+        flex-shrink: 0;
+      }
+
+      .status-pill {
+        display: inline-flex;
+        align-items: center;
+        padding: 3px 10px;
+        border-radius: 999px;
+        font-size: 12px;
+        font-weight: 600;
+        background: var(--pill-muted-bg);
+        color: var(--pill-muted-fg);
+        white-space: nowrap;
+      }
+
+      .status-pill[data-state='running'] {
+        background: var(--pill-running-bg);
+        color: var(--pill-running-fg);
+      }
+
+      .status-pill[data-state='paused'] {
+        background: var(--pill-paused-bg);
+        color: var(--pill-paused-fg);
+      }
+
+      .status-pill[data-state='backing-off'] {
+        background: var(--pill-warn-bg);
+        color: var(--pill-warn-fg);
+      }
+
+      .status-pill[data-state='rate-limited'] {
+        background: var(--pill-error-bg);
+        color: var(--pill-error-fg);
+      }
+
+      .card {
+        background: var(--surface);
+        border: 1px solid var(--border);
+        border-radius: 10px;
+        padding: 12px 14px;
+        box-shadow: var(--shadow);
+      }
+
+      .card-header {
+        display: flex;
+        align-items: center;
+        justify-content: space-between;
+        gap: 8px;
+        margin-bottom: 10px;
+      }
+
+      .card-title {
+        margin: 0;
+        font-size: 12px;
+        font-weight: 700;
+        text-transform: uppercase;
+        letter-spacing: 0.04em;
+        color: var(--text-muted);
+      }
+
+      .status-grid {
+        margin: 0;
+        display: grid;
+        grid-template-columns: 112px 1fr;
+        gap: 6px 12px;
+      }
+
+      .status-grid dt {
+        color: var(--text-muted);
+        font-weight: 500;
+      }
+
+      .status-grid dd {
+        margin: 0;
+        word-break: break-word;
+      }
+
+      .quick-actions {
+        display: flex;
+        gap: 8px;
+        margin-top: 10px;
+        padding-top: 10px;
+        border-top: 1px solid var(--border);
+      }
+
+      button {
+        font: inherit;
+        border-radius: 7px;
+        border: 1px solid var(--border);
+        background: var(--surface-subtle);
+        color: var(--text);
+        padding: 6px 11px;
+        font-weight: 600;
+        cursor: pointer;
+        transition:
+          background-color 0.12s ease,
+          border-color 0.12s ease,
+          opacity 0.12s ease;
+      }
+
+      button:hover:not(:disabled) {
+        border-color: var(--accent);
+      }
+
+      button:disabled {
+        opacity: 0.5;
+        cursor: not-allowed;
+      }
+
+      button.primary {
+        background: var(--accent);
+        border-color: var(--accent);
+        color: var(--accent-text);
+      }
+
+      button.primary:hover:not(:disabled) {
+        background: var(--accent-hover);
+        border-color: var(--accent-hover);
+      }
+
+      .form-row {
+        display: grid;
+        grid-template-columns: 1fr 92px 104px;
+        gap: 8px;
+        margin-bottom: 8px;
+      }
+
+      .field {
+        display: flex;
+        flex-direction: column;
+        gap: 4px;
+      }
+
+      .field-label {
+        font-size: 11px;
+        font-weight: 600;
+        color: var(--text-muted);
+      }
+
+      input,
+      select,
+      textarea {
+        font: inherit;
+        width: 100%;
+        padding: 6px 8px;
+        border-radius: 7px;
+        border: 1px solid var(--border);
+        background: var(--surface-subtle);
+        color: var(--text);
+      }
+
+      textarea {
+        min-height: 54px;
+        resize: vertical;
+      }
+
+      .form-footer {
+        display: flex;
+        align-items: center;
+        justify-content: space-between;
+        gap: 10px;
+        margin-top: 8px;
+      }
+
+      .feedback {
+        font-size: 12px;
+        min-height: 18px;
+        color: var(--text-muted);
+      }
+
+      .feedback[data-tone='ok'] {
+        color: var(--feedback-ok);
+      }
+
+      .feedback[data-tone='error'] {
+        color: var(--feedback-err);
+      }
+
+      .notifications-list {
+        display: flex;
+        flex-direction: column;
+        gap: 6px;
+        max-height: 190px;
+        overflow-y: auto;
+      }
+
+      .notification-item {
+        width: 100%;
+        text-align: left;
+        display: flex;
+        flex-direction: column;
+        gap: 3px;
+        padding: 8px 10px;
+        border-radius: 8px;
+        border: 1px solid var(--border);
+        background: var(--surface-subtle);
+        font-weight: 400;
+      }
+
+      .notification-meta {
+        display: flex;
+        align-items: center;
+        justify-content: space-between;
+        gap: 8px;
+        font-size: 11px;
+      }
+
+      .notif-kind {
+        display: inline-block;
+        padding: 1px 7px;
+        border-radius: 999px;
+        font-weight: 600;
+        background: var(--pill-muted-bg);
+        color: var(--pill-muted-fg);
+      }
+
+      .notif-kind[data-kind='plan-ready'] {
+        background: var(--pill-running-bg);
+        color: var(--pill-running-fg);
+      }
+
+      .notif-kind[data-kind='run-blocked'] {
+        background: var(--pill-error-bg);
+        color: var(--pill-error-fg);
+      }
+
+      .notif-kind[data-kind='question'] {
+        background: var(--pill-paused-bg);
+        color: var(--pill-paused-fg);
+      }
+
+      .notif-time {
+        color: var(--text-muted);
+      }
+
+      .notif-title {
+        font-weight: 600;
+        font-size: 12.5px;
+      }
+
+      .notif-body {
+        font-size: 12px;
+        color: var(--text-muted);
+      }
+
+      .empty-state {
+        margin: 0;
+        padding: 10px 4px;
+        color: var(--text-muted);
+        font-size: 12px;
+      }
+    </style>
+  </head>
+  <body>
+    <main class="container">
+      <header class="header">
+        <div class="title-group">
+          <h1 id="app-title">Dark Factory Desktop</h1>
+          <span id="app-version" class="version"></span>
+        </div>
+        <div class="header-actions">
+          <span id="status-badge" class="status-pill" data-state="idle">Loading…</span>
+          <button id="toggle-pause-btn" type="button" disabled>Pause watching</button>
+        </div>
+      </header>
+
+      <section class="card" aria-label="Watcher Status">
+        <div class="card-header">
+          <h2 class="card-title">Watcher Status</h2>
+        </div>
+        <dl class="status-grid">
+          <dt>Last poll</dt>
+          <dd id="last-poll">Never</dd>
+          <dt>Watched repos</dt>
+          <dd id="watched-repos">None</dd>
+          <dt>Rate limit</dt>
+          <dd id="rate-limit">OK</dd>
+          <dt>Last error</dt>
+          <dd id="last-error">None</dd>
+          <dt>Start at login</dt>
+          <dd id="login-status">Disabled</dd>
+        </dl>
+        <div class="quick-actions">
+          <button id="open-logs-btn" type="button">Open logs</button>
+          <button id="open-config-btn" type="button">Open config</button>
+        </div>
+      </section>
+
+      <section class="card" aria-label="Run Now">
+        <div class="card-header">
+          <h2 class="card-title">Run Now</h2>
+        </div>
+        <form id="run-now-form" novalidate>
+          <div class="form-row">
+            <label class="field">
+              <span class="field-label">Repository</span>
+              <input
+                id="run-now-repo"
+                name="repo"
+                type="text"
+                list="watched-repos-datalist"
+                placeholder="owner/repo"
+                autocomplete="off"
+                required
+              />
+            </label>
+            <label class="field">
+              <span class="field-label">Issue #</span>
+              <input
+                id="run-now-issue"
+                name="issue"
+                type="number"
+                min="1"
+                step="1"
+                placeholder="42"
+                required
+              />
+            </label>
+            <label class="field">
+              <span class="field-label">Mode</span>
+              <select id="run-now-mode" name="mode">
+                <option value="start">Start</option>
+                <option value="resume">Resume</option>
+              </select>
+            </label>
+          </div>
+          <datalist id="watched-repos-datalist"></datalist>
+
+          <label id="run-now-reply-group" class="field" hidden>
+            <span class="field-label">Reply body (optional for resume)</span>
+            <textarea
+              id="run-now-reply"
+              name="replyBody"
+              placeholder="Provide an answer for a parked question…"
+            ></textarea>
+          </label>
+
+          <div class="form-footer">
+            <span id="run-now-feedback" class="feedback" role="status" aria-live="polite"></span>
+            <button id="run-now-submit" type="submit" class="primary">Run now</button>
+          </div>
+        </form>
+      </section>
+
+      <section class="card" aria-label="Recent Notifications">
+        <div class="card-header">
+          <h2 class="card-title">Recent Notifications</h2>
+        </div>
+        <div id="notifications-list" class="notifications-list">
+          <p class="empty-state">No recent notifications yet.</p>
+        </div>
+      </section>
+    </main>
+    <script src="./panel.js"></script>
+  </body>
+</html>

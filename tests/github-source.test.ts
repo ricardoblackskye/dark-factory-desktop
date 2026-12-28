@@ -3,6 +3,7 @@ import path from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { describe, expect, it, vi } from 'vitest'
 import {
+  BLOCKED_LABELS,
   createGitHubSource,
   DEFAULT_RATE_LIMIT_BACKOFF_MS,
   EVE_COMMENT_PREFIX,
@@ -993,5 +994,296 @@ describe('createGitHubSource', () => {
 
     expect(await collectIssues(githubSource, 'acme/widget')).toEqual([42])
     expect(await collectIssues(linearStub, 'acme/widget')).toEqual([101])
+  })
+
+  describe('source notifications', () => {
+    it('exports BLOCKED_LABELS containing blocked and dark-factory-blocked', () => {
+      expect(BLOCKED_LABELS).toBeInstanceOf(Set)
+      expect(BLOCKED_LABELS.has('blocked')).toBe(true)
+      expect(BLOCKED_LABELS.has('dark-factory-blocked')).toBe(true)
+    })
+
+    it('emits plan-ready notification for Eve plan comment on parked issue without emitting a SourceEvent', async () => {
+      const parkedIssues = [
+        {
+          id: 10044,
+          number: 44,
+          state: 'open',
+          body: 'Clarify export schema',
+          user: { login: 'alice', type: 'User' },
+          labels: [{ name: 'dark-factory' }, { name: 'needs-answer' }],
+          created_at: '2026-12-22T09:57:00Z',
+          updated_at: '2026-12-22T10:00:00Z',
+        },
+      ]
+      const comments = [
+        {
+          id: 9101,
+          issue_url: 'https://api.github.com/repos/acme/widget/issues/44',
+          user: { login: 'dark-factory-app[bot]', type: 'Bot' },
+          body: `${EVE_COMMENT_PREFIX}\n\n${PLAN_MARKER}\n## Plan\n- Step 1`,
+          created_at: '2026-12-22T10:14:00Z',
+          updated_at: '2026-12-22T10:14:00Z',
+        },
+      ]
+
+      const fetchMock = vi.fn<typeof fetch>(async (input) => {
+        if (String(input).includes('/issues/comments')) {
+          return jsonResponse(comments)
+        }
+        return jsonResponse(parkedIssues)
+      })
+
+      const source = createGitHubSource({ fetchImpl: fetchMock })
+      const result = await source.poll('acme/widget')
+
+      expect(result.events).toEqual([])
+      expect(result.notifications).toEqual([
+        {
+          kind: 'plan-ready',
+          repo: 'acme/widget',
+          issue: 44,
+          commentId: '9101',
+          summary: 'Plan ready and awaiting approval.',
+          timestamp: '2026-12-22T10:14:00Z',
+        },
+      ])
+
+      // Boundary re-poll should not re-emit the same plan-ready notification
+      const secondPoll = await source.poll('acme/widget')
+      expect(secondPoll.events).toEqual([])
+      expect(secondPoll.notifications).toBeUndefined()
+    })
+
+    it('emits question notification for Eve comment without plan marker (including [bot] author) without emitting a SourceEvent', async () => {
+      const parkedIssues = [
+        {
+          id: 10044,
+          number: 44,
+          state: 'open',
+          body: 'Clarify export schema',
+          user: { login: 'alice', type: 'User' },
+          labels: [{ name: 'dark-factory' }, { name: 'needs-answer' }],
+          created_at: '2026-12-22T09:57:00Z',
+          updated_at: '2026-12-22T10:00:00Z',
+        },
+      ]
+      const comments = [
+        {
+          id: 9201,
+          issue_url: 'https://api.github.com/repos/acme/widget/issues/44',
+          user: { login: 'eve-factory[bot]', type: 'Bot' },
+          body: `${EVE_COMMENT_PREFIX}\n\n### Clarifying question\nShould we support CSV export too?`,
+          created_at: '2026-12-22T10:15:00Z',
+          updated_at: '2026-12-22T10:15:00Z',
+        },
+        {
+          id: 9202,
+          issue_url: 'https://api.github.com/repos/acme/widget/issues/44',
+          user: { login: 'alice', type: 'User' },
+          body: `${EVE_COMMENT_PREFIX}\n   \n`,
+          created_at: '2026-12-22T10:16:00Z',
+          updated_at: '2026-12-22T10:16:00Z',
+        },
+      ]
+
+      const fetchMock = vi.fn<typeof fetch>(async (input) => {
+        if (String(input).includes('/issues/comments')) {
+          return jsonResponse(comments)
+        }
+        return jsonResponse(parkedIssues)
+      })
+
+      const source = createGitHubSource({ fetchImpl: fetchMock })
+      const result = await source.poll('acme/widget')
+
+      expect(result.events).toEqual([])
+      expect(result.notifications).toEqual([
+        {
+          kind: 'question',
+          repo: 'acme/widget',
+          issue: 44,
+          commentId: '9201',
+          summary: 'Clarifying question',
+          timestamp: '2026-12-22T10:15:00Z',
+        },
+        {
+          kind: 'question',
+          repo: 'acme/widget',
+          issue: 44,
+          commentId: '9202',
+          summary: 'Eve posted a question.',
+          timestamp: '2026-12-22T10:16:00Z',
+        },
+      ])
+    })
+
+    it('emits run-blocked notification for open dark-factory issues with blocked or dark-factory-blocked labels and deduplicates on boundary re-poll', async () => {
+      const T1 = '2026-12-22T10:30:00Z'
+      const issues = [
+        {
+          id: 10050,
+          number: 50,
+          state: 'open',
+          body: 'Waiting on dependency',
+          user: { login: 'alice', type: 'User' },
+          labels: [{ name: 'dark-factory' }, { name: 'blocked' }],
+          created_at: '2026-12-22T10:00:00Z',
+          updated_at: T1,
+        },
+        {
+          id: 10051,
+          number: 51,
+          state: 'open',
+          body: 'Blocked by factory',
+          user: { login: 'bob', type: 'User' },
+          labels: [{ name: 'dark-factory' }, { name: 'dark-factory-blocked' }],
+          created_at: '2026-12-22T10:05:00Z',
+          updated_at: T1,
+        },
+        {
+          id: 10052,
+          number: 52,
+          state: 'open',
+          body: 'Blocked without trigger label',
+          user: { login: 'bob', type: 'User' },
+          labels: [{ name: 'blocked' }],
+          created_at: '2026-12-22T10:05:00Z',
+          updated_at: T1,
+        },
+      ]
+
+      const fetchMock = vi.fn<typeof fetch>(async () => jsonResponse(issues))
+      const source = createGitHubSource({ fetchImpl: fetchMock })
+
+      const poll1 = await source.poll('acme/widget')
+      expect(poll1.notifications).toEqual([
+        {
+          kind: 'run-blocked',
+          repo: 'acme/widget',
+          issue: 50,
+          commentId: null,
+          summary: 'Issue is marked blocked.',
+          timestamp: T1,
+        },
+        {
+          kind: 'run-blocked',
+          repo: 'acme/widget',
+          issue: 51,
+          commentId: null,
+          summary: 'Issue is marked blocked.',
+          timestamp: T1,
+        },
+      ])
+
+      // Boundary re-poll echoes same issues at T1 -> deduplicated
+      const poll2 = await source.poll('acme/widget')
+      expect(poll2.notifications).toBeUndefined()
+    })
+
+    it('deduplicates run-blocked notifications by transition across updated_at changes and re-emits after unblock and re-block', async () => {
+      const T1 = '2026-12-22T10:30:00Z'
+      const T2 = '2026-12-22T10:35:00Z'
+      const T3 = '2026-12-22T10:40:00Z'
+      const T4 = '2026-12-22T10:45:00Z'
+
+      let step = 0
+      const fetchMock = vi.fn<typeof fetch>(async () => {
+        if (step === 1) {
+          return jsonResponse([
+            {
+              id: 10060,
+              number: 60,
+              state: 'open',
+              body: 'Initially blocked',
+              user: { login: 'alice', type: 'User' },
+              labels: [{ name: 'dark-factory' }, { name: 'blocked' }],
+              created_at: '2026-12-22T10:00:00Z',
+              updated_at: T1,
+            },
+          ])
+        }
+        if (step === 2) {
+          return jsonResponse([
+            {
+              id: 10060,
+              number: 60,
+              state: 'open',
+              body: 'Still blocked after comment or edit',
+              user: { login: 'alice', type: 'User' },
+              labels: [{ name: 'dark-factory' }, { name: 'blocked' }],
+              created_at: '2026-12-22T10:00:00Z',
+              updated_at: T2,
+            },
+          ])
+        }
+        if (step === 3) {
+          return jsonResponse([
+            {
+              id: 10060,
+              number: 60,
+              state: 'open',
+              body: 'Unblocked',
+              user: { login: 'alice', type: 'User' },
+              labels: [{ name: 'dark-factory' }],
+              created_at: '2026-12-22T10:00:00Z',
+              updated_at: T3,
+            },
+          ])
+        }
+        return jsonResponse([
+          {
+            id: 10060,
+            number: 60,
+            state: 'open',
+            body: 'Blocked again',
+            user: { login: 'alice', type: 'User' },
+            labels: [{ name: 'dark-factory' }, { name: 'blocked' }],
+            created_at: '2026-12-22T10:00:00Z',
+            updated_at: T4,
+          },
+        ])
+      })
+
+      const source = createGitHubSource({ fetchImpl: fetchMock })
+
+      // Poll 1: dark-factory + blocked -> emits run-blocked
+      step = 1
+      const poll1 = await source.poll('acme/widget')
+      expect(poll1.notifications).toEqual([
+        {
+          kind: 'run-blocked',
+          repo: 'acme/widget',
+          issue: 60,
+          commentId: null,
+          summary: 'Issue is marked blocked.',
+          timestamp: T1,
+        },
+      ])
+
+      // Poll 2: updated_at advances while still blocked -> does NOT re-emit run-blocked
+      step = 2
+      const poll2 = await source.poll('acme/widget')
+      expect(poll2.notifications).toBeUndefined()
+
+      // Poll 3: blocked label removed -> clears tracked state, no run-blocked notification
+      step = 3
+      const poll3 = await source.poll('acme/widget')
+      expect(poll3.notifications).toBeUndefined()
+
+      // Poll 4: blocked label re-added -> emits a fresh run-blocked notification
+      step = 4
+      const poll4 = await source.poll('acme/widget')
+      expect(poll4.notifications).toEqual([
+        {
+          kind: 'run-blocked',
+          repo: 'acme/widget',
+          issue: 60,
+          commentId: null,
+          summary: 'Issue is marked blocked.',
+          timestamp: T4,
+        },
+      ])
+    })
   })
 })
