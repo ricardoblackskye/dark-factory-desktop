@@ -4,7 +4,7 @@
 (`agent-eve`) with the remote issue boards. This document is **the plan the repository is built
 to**; the baseline (`#2`), the Electron app shell & tray skeleton (`#3`), the configuration model &
 OS keychain credentials (`#4`), the Factory runner contract (`#5`), the GitHub source adapter (`#6`),
-and the local state store (`#7`) are implemented.
+the local state store (`#7`), and the watcher core (`#8`) are implemented.
 
 ## The boundary
 
@@ -26,7 +26,7 @@ The app decides nothing. It notices what a human did and asks the Factory to act
 | Factory contract — invoke the `agent-eve` runner | #5    | implemented                                                  |
 | GitHub source adapter                            | #6    | implemented                                                  |
 | Local state store — idempotency on comment id    | #7    | implemented                                                  |
-| Watcher core — polling scheduler, backoff        | #8    | planned                                                      |
+| Watcher core — polling scheduler, backoff        | #8    | implemented                                                  |
 | Tray UI + notifications                          | #9    | planned                                                      |
 | Test suite — fixtures, fake GitHub, end-to-end   | #10   | planned                                                      |
 
@@ -64,13 +64,16 @@ agent-eve (classifies approval / revision, runs the step, writes the ledger)
   `304`, PR/bot/Eve/plan filtering, atomic cursor commit on `403`/`429` rate-limit backoff)
 - `src/state-store.ts` — local state store (`resolveStatePath`, `createStateStore`,
   `dispatchEventIdempotently`, `StateStoreError`)
+- `src/watcher.ts` — watcher polling core (`computeNextPollDelayMs`, `createWatcher`,
+  `Watcher`, `WatcherStatus`, `WatcherState`, `RateLimitStatus`)
 - `src/factory-runner.ts` — local `agent-eve` runner adapter (`createFactoryRunner`,
   `validateAgentEvePath`, `buildFactoryArgs`, `resolveSpawnCommand`, `buildRunLogPath`, per-reply
   `0600` answer file, redacted run logs, per-`repo#issue` concurrency guard)
-- `src/shell.ts` — Electron-free pure helpers (tray menu descriptors, escaped settings HTML,
-  login-item options, smoke flag parsing)
-- `src/main.ts` — Electron main process (single-instance lock, system tray, placeholder settings
-  window, `--smoke` mode)
+- `src/shell.ts` — Electron-free pure helpers (tray menu descriptors with watcher status and
+  pause/resume toggle, escaped settings HTML with watcher status, login-item options, smoke flag
+  parsing)
+- `src/main.ts` — Electron main process (single-instance lock, system tray, watcher lifecycle and
+  pause/resume wiring, placeholder settings window, `--smoke` mode)
 - `assets/tray-icon.png` — 32×32 PNG tray icon
 - `scripts/smoke-electron.mjs` — Electron smoke test harness (`npm run smoke`)
 
@@ -87,10 +90,9 @@ disabled.
 
 `src/factory-runner.ts` spawns `config.factoryCommand` (default `npm run df:local-run --`) in
 `config.agentEvePath` without a shell (`shell: false`, with `resolveSpawnCommand` resolving
-`npm` / `npm.cmd` on Windows to `process.execPath` + `npm-cli.js`; note that when wired into
-Electron (`#8`/`#9`/`#12`) on Windows, `process.execPath` will be Electron, requiring
-`ELECTRON_RUN_AS_NODE=1` or explicit Node resolution) and emits only the CLI flags accepted by
-`agent-eve`:
+`npm` / `npm.cmd` on Windows to `node.exe` on `PATH` — or `process.execPath` with
+`ELECTRON_RUN_AS_NODE=1` when running inside Electron — plus `npm-cli.js`) and emits only the CLI
+flags accepted by `agent-eve`:
 
 - **Start:** `--repo <owner>/<repo> --issue <n> [--workspace-root <path>] [--allow-remote-store]`
 - **Resume:** same flags plus `--resume` and `--answer-file <path>` (written per reply with `0600`
@@ -116,8 +118,8 @@ GitHub, Linear, Jira, or ADO adapters to plug in without changing the watcher or
   keys, and `ETag` values (`If-None-Match` → `304 Not Modified`), and skips polling
   `/issues/comments` altogether whenever no watched issue is currently parked with `needs-answer`.
 - **Single-page scope (`#6`):** polls a single page (`per_page=100`) per endpoint; pagination via
-  `Link: rel="next"` for busy repos with >100 open issues is deferred to `#8`, and cross-restart
-  idempotency lives in `#7`.
+  `Link: rel="next"` for busy repos with >100 open issues is deferred to a future issue, and
+  cross-restart idempotency lives in `#7`.
 - **Bot & self-traffic filtering:** ignores pull requests returned by `/issues`, bot accounts
   (`type === 'Bot'` or `*[bot]`), Eve comments prefixed with `🤖 **Eve** (Dark Factory)`, and
   plan comments containing `<!-- dark-factory:plan -->`.
@@ -141,3 +143,25 @@ the OS app-data directory (overridable via `statePath` or `DFD_STATE_PATH`):
   `agent-eve`'s ledger as the authoritative backstop.
 - **Startup path logging:** the resolved state store path is logged on store creation and at main
   process startup.
+
+### Watcher core
+
+`src/watcher.ts` drives the polling loop across configured repositories and dispatches events to
+`FactoryRunner`:
+
+- **Recursive `setTimeout` scheduling:** uses recursive `setTimeout` plus an in-flight `polling`
+  guard so polls never overlap even when a cycle exceeds the configured interval (default 30 s).
+- **Exponential backoff & rate-limit delay:** `computeNextPollDelayMs` backs off exponentially on
+  5xx/network errors (capped and reset to the base interval on a clean poll) and honors
+  `Retry-After` delays from rate-limited `PollResult` responses while surfacing rate-limit status.
+- **Offline resilience:** catches all poll errors without crashing, records a redacted `lastError`,
+  and automatically resumes normal polling and clears `lastError` when connectivity returns.
+- **Busy-aware idempotent, non-blocking dispatch:** checks `store.hasHandled(event)` and
+  `runner.isRunning(event.repo, event.issue)` before calling `dispatchEventIdempotently` so a busy
+  runner never marks an unhandled event as handled, and launches `runner.run(...)` without blocking
+  subsequent polls.
+- **Electron tray & Settings wiring:** `src/main.ts` preserves `app.requestSingleInstanceLock()`,
+  wires `createWatcher` on startup (skipped in `--smoke` mode, falling back gracefully when not
+  configured), syncs `WatcherStatus` into the tray menu/tooltip and Settings HTML via
+  `src/shell.ts`, wires **Pause watching** / **Resume watching** to `pause()` / `resume()`, and
+  calls `stop()` on `before-quit`.

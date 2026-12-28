@@ -10,23 +10,39 @@ import {
   type MenuItemConstructorOptions,
 } from 'electron'
 
+import { loadConfig } from './config.js'
+import { createFactoryRunner } from './factory-runner.js'
+import { createGitHubSource } from './github-source.js'
 import { APP_VERSION, describeApp } from './index.js'
-import { createSafeLogger } from './logger.js'
+import { createKeyringSecretStore } from './keychain.js'
+import { createSafeLogger, redactSecrets, type SafeLogger } from './logger.js'
 import {
   buildLoginItemQuery,
   buildLoginItemSettings,
   buildTrayMenuDescriptors,
+  formatTrayTooltip,
   isLoginItemSupported,
   parseSmokeFlags,
   renderSettingsHtml,
   type TrayMenuItemDescriptor,
+  type WatcherStatusSummary,
 } from './shell.js'
-import { resolveStatePath } from './state-store.js'
+import { createStateStore, resolveStatePath } from './state-store.js'
+import { createWatcher, DEFAULT_MAX_BACKOFF_MS, type Watcher } from './watcher.js'
 
 const { smoke } = parseSmokeFlags(process.argv)
 
 let tray: Tray | null = null
 let settingsWindow: BrowserWindow | null = null
+let watcher: Watcher | null = null
+let isQuitting = false
+let lastRenderedUiKey: string | null = null
+let watcherStatus: WatcherStatusSummary = {
+  state: 'not-configured',
+  lastPollAt: null,
+  lastError: null,
+  rateLimit: { limited: false, retryAfterMs: null, resetAt: null },
+}
 
 function loginItemContext() {
   return {
@@ -50,8 +66,36 @@ function buildSettingsDataUrl(): string {
     version: APP_VERSION,
     openAtLogin: getOpenAtLogin(),
     loginItemSupported: isLoginItemSupported(process.platform),
+    watcherStatus,
   })
   return `data:text/html;charset=utf-8,${encodeURIComponent(html)}`
+}
+
+function buildRenderedUiKey(): string {
+  return JSON.stringify({
+    state: watcherStatus.state,
+    lastPollAt: watcherStatus.lastPollAt,
+    lastError: watcherStatus.lastError,
+    consecutiveErrors: watcherStatus.consecutiveErrors ?? 0,
+    rateLimit: watcherStatus.rateLimit,
+    openAtLogin: getOpenAtLogin(),
+  })
+}
+
+function refreshWatcherUi(): void {
+  if (isQuitting) {
+    return
+  }
+  const uiKey = buildRenderedUiKey()
+  if (uiKey === lastRenderedUiKey) {
+    return
+  }
+  lastRenderedUiKey = uiKey
+  tray?.setToolTip(formatTrayTooltip(describeApp(), watcherStatus))
+  refreshTrayMenu()
+  if (settingsWindow && !settingsWindow.isDestroyed()) {
+    void settingsWindow.loadURL(buildSettingsDataUrl())
+  }
 }
 
 function setOpenAtLogin(openAtLogin: boolean): void {
@@ -59,10 +103,7 @@ function setOpenAtLogin(openAtLogin: boolean): void {
     return
   }
   app.setLoginItemSettings(buildLoginItemSettings({ ...loginItemContext(), openAtLogin }))
-  refreshTrayMenu()
-  if (settingsWindow && !settingsWindow.isDestroyed()) {
-    void settingsWindow.loadURL(buildSettingsDataUrl())
-  }
+  refreshWatcherUi()
 }
 
 function toMenuItem(descriptor: TrayMenuItemDescriptor): MenuItemConstructorOptions {
@@ -90,6 +131,24 @@ function toMenuItem(descriptor: TrayMenuItemDescriptor): MenuItemConstructorOpti
     }
   }
 
+  if (descriptor.id === 'toggle-pause') {
+    return {
+      type: 'normal',
+      label: descriptor.label,
+      enabled: descriptor.enabled,
+      click: () => {
+        if (!watcher) {
+          return
+        }
+        if (watcher.getStatus().state === 'paused') {
+          watcher.resume()
+        } else {
+          watcher.pause()
+        }
+      },
+    }
+  }
+
   if (descriptor.id === 'settings') {
     return {
       type: 'normal',
@@ -114,6 +173,7 @@ function refreshTrayMenu(): void {
     appLabel: describeApp(),
     openAtLogin: getOpenAtLogin(),
     loginItemSupported: isLoginItemSupported(process.platform),
+    watcherStatus,
   })
   const template = descriptors.map(toMenuItem)
   tray?.setContextMenu(Menu.buildFromTemplate(template))
@@ -130,8 +190,8 @@ function openSettingsWindow(): void {
   }
 
   settingsWindow = new BrowserWindow({
-    width: 420,
-    height: 260,
+    width: 480,
+    height: 360,
     resizable: false,
     title: describeApp(),
     webPreferences: {
@@ -145,6 +205,72 @@ function openSettingsWindow(): void {
   settingsWindow.on('closed', () => {
     settingsWindow = null
   })
+}
+
+function collectTokenSecrets(token: string | null): string[] | undefined {
+  if (!token) {
+    return undefined
+  }
+  const unique = [...new Set([token, token.trim()].filter((value) => value.length > 0))]
+  return unique.length > 0 ? unique : undefined
+}
+
+async function startWatcher(logger: SafeLogger): Promise<void> {
+  let token: string | null = null
+  try {
+    const config = loadConfig()
+    token = await createKeyringSecretStore().getSecret()
+    if (isQuitting) {
+      return
+    }
+    if (!token) {
+      const missingTokenMessage = 'GitHub token not found in OS keychain. Run "npm run setup".'
+      logger.error(missingTokenMessage)
+      watcherStatus = {
+        state: 'not-configured',
+        lastPollAt: null,
+        lastError: missingTokenMessage,
+        rateLimit: { limited: false, retryAfterMs: null, resetAt: null },
+      }
+      refreshWatcherUi()
+      return
+    }
+
+    const tokenSecrets = collectTokenSecrets(token) ?? []
+    for (const secret of tokenSecrets) {
+      logger.addSecret(secret)
+    }
+    const store = createStateStore({ statePath: config.statePath, logger })
+    const source = createGitHubSource({ token })
+    const runner = createFactoryRunner({ config, secrets: tokenSecrets })
+    const pollIntervalMs = config.pollIntervalSeconds * 1_000
+    watcher = createWatcher({
+      source,
+      store,
+      runner,
+      repos: config.watchedRepos,
+      pollIntervalMs,
+      maxBackoffMs: Math.max(DEFAULT_MAX_BACKOFF_MS, pollIntervalMs),
+      logger,
+      secrets: tokenSecrets,
+    })
+    watcher.onStatusChange((nextStatus) => {
+      watcherStatus = nextStatus
+      refreshWatcherUi()
+    })
+    watcher.start()
+  } catch (err: unknown) {
+    const message = err instanceof Error ? err.message : String(err)
+    const safeMessage = redactSecrets(message, collectTokenSecrets(token))
+    logger.error(`Watcher not started: ${safeMessage}`)
+    watcherStatus = {
+      state: 'not-configured',
+      lastPollAt: null,
+      lastError: safeMessage,
+      rateLimit: { limited: false, retryAfterMs: null, resetAt: null },
+    }
+    refreshWatcherUi()
+  }
 }
 
 const SMOKE_SAFETY_TIMEOUT_MS = 30_000
@@ -206,9 +332,14 @@ if (!gotLock) {
     // Keep running in the system tray when the Settings window is closed.
   })
 
+  app.on('before-quit', () => {
+    isQuitting = true
+    watcher?.stop()
+  })
+
   app
     .whenReady()
-    .then(() => {
+    .then(async () => {
       const iconPath = path.join(app.getAppPath(), 'assets', 'tray-icon.png')
       const icon = nativeImage.createFromPath(iconPath)
       if (icon.isEmpty()) {
@@ -216,15 +347,17 @@ if (!gotLock) {
       }
 
       tray = new Tray(icon)
-      tray.setToolTip(describeApp())
+      tray.setToolTip(formatTrayTooltip(describeApp(), watcherStatus))
       refreshTrayMenu()
 
       const logger = createSafeLogger()
-      logger.info(`State store path: ${resolveStatePath()}`)
 
       if (smoke) {
+        logger.info(`State store path: ${resolveStatePath()}`)
         console.log(`SMOKE_READY ${describeApp()}`)
         wireSmokeShutdown()
+      } else {
+        await startWatcher(logger)
       }
     })
     .catch((err: unknown) => {
