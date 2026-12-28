@@ -26,6 +26,7 @@
 
   let isSubmittingRun = false
   let currentCanRunNow = true
+  let currentCanToggle = false
   let hasAutoFilledRepo = false
 
   function formatStateLabel(status) {
@@ -147,10 +148,19 @@
         if (!api || typeof api.openIssueUrl !== 'function') {
           return
         }
-        Promise.resolve(api.openIssueUrl(item.url)).catch((error) => {
-          const message = error instanceof Error ? error.message : String(error)
-          setFeedback(`Failed to open issue: ${message}`, 'error')
-        })
+        Promise.resolve(api.openIssueUrl(item.url))
+          .then((result) => {
+            if (result && result.ok === false) {
+              setFeedback(
+                `Failed to open issue: ${result.error || 'Unable to open issue URL.'}`,
+                'error',
+              )
+            }
+          })
+          .catch((error) => {
+            const message = error instanceof Error ? error.message : String(error)
+            setFeedback(`Failed to open issue: ${message}`, 'error')
+          })
       })
 
       notificationsListEl.appendChild(button)
@@ -162,8 +172,18 @@
       return
     }
 
-    appTitleEl.textContent = snapshot.appLabel || 'Dark Factory Desktop'
-    appVersionEl.textContent = snapshot.version ? `v${snapshot.version}` : ''
+    const rawLabel = (snapshot.appLabel || 'Dark Factory Desktop').trim()
+    const version = snapshot.version ? String(snapshot.version).trim() : ''
+    let displayTitle = rawLabel
+    if (version) {
+      if (displayTitle.endsWith(` v${version}`)) {
+        displayTitle = displayTitle.slice(0, -(version.length + 2)).trim()
+      } else if (displayTitle.endsWith(` ${version}`)) {
+        displayTitle = displayTitle.slice(0, -(version.length + 1)).trim()
+      }
+    }
+    appTitleEl.textContent = displayTitle || 'Dark Factory Desktop'
+    appVersionEl.textContent = version ? `v${version}` : ''
 
     const status = snapshot.watcherStatus
     if (status) {
@@ -171,13 +191,13 @@
       statusBadgeEl.dataset.state = status.state
 
       const isPaused = status.state === 'paused'
-      const canToggle =
+      currentCanToggle =
         status.state === 'running' ||
         status.state === 'paused' ||
         status.state === 'backing-off' ||
         status.state === 'rate-limited'
       togglePauseBtn.textContent = isPaused ? 'Resume watching' : 'Pause watching'
-      togglePauseBtn.disabled = !canToggle
+      togglePauseBtn.disabled = !currentCanToggle
 
       currentCanRunNow = status.state !== 'not-configured' && status.state !== 'stopped'
       syncSubmitButton()
@@ -220,9 +240,12 @@
       .then((updated) => {
         if (updated) {
           renderSnapshot(updated)
+        } else {
+          togglePauseBtn.disabled = !currentCanToggle
         }
       })
       .catch((error) => {
+        togglePauseBtn.disabled = !currentCanToggle
         const message = error instanceof Error ? error.message : String(error)
         setFeedback(`Failed to toggle watcher: ${message}`, 'error')
       })
@@ -232,20 +255,38 @@
     if (!api || typeof api.openLogs !== 'function') {
       return
     }
-    Promise.resolve(api.openLogs()).catch((error) => {
-      const message = error instanceof Error ? error.message : String(error)
-      setFeedback(`Failed to open logs: ${message}`, 'error')
-    })
+    Promise.resolve(api.openLogs())
+      .then((result) => {
+        if (result && result.ok === false) {
+          setFeedback(
+            `Failed to open logs: ${result.error || 'Unable to open logs directory.'}`,
+            'error',
+          )
+        }
+      })
+      .catch((error) => {
+        const message = error instanceof Error ? error.message : String(error)
+        setFeedback(`Failed to open logs: ${message}`, 'error')
+      })
   })
 
   openConfigBtn.addEventListener('click', () => {
     if (!api || typeof api.openConfig !== 'function') {
       return
     }
-    Promise.resolve(api.openConfig()).catch((error) => {
-      const message = error instanceof Error ? error.message : String(error)
-      setFeedback(`Failed to open config: ${message}`, 'error')
-    })
+    Promise.resolve(api.openConfig())
+      .then((result) => {
+        if (result && result.ok === false) {
+          setFeedback(
+            `Failed to open config: ${result.error || 'Unable to open config file.'}`,
+            'error',
+          )
+        }
+      })
+      .catch((error) => {
+        const message = error instanceof Error ? error.message : String(error)
+        setFeedback(`Failed to open config: ${message}`, 'error')
+      })
   })
 
   runNowForm.addEventListener('submit', (event) => {

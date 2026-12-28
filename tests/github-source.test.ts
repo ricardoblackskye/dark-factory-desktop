@@ -1180,5 +1180,110 @@ describe('createGitHubSource', () => {
       const poll2 = await source.poll('acme/widget')
       expect(poll2.notifications).toBeUndefined()
     })
+
+    it('deduplicates run-blocked notifications by transition across updated_at changes and re-emits after unblock and re-block', async () => {
+      const T1 = '2026-12-22T10:30:00Z'
+      const T2 = '2026-12-22T10:35:00Z'
+      const T3 = '2026-12-22T10:40:00Z'
+      const T4 = '2026-12-22T10:45:00Z'
+
+      let step = 0
+      const fetchMock = vi.fn<typeof fetch>(async () => {
+        if (step === 1) {
+          return jsonResponse([
+            {
+              id: 10060,
+              number: 60,
+              state: 'open',
+              body: 'Initially blocked',
+              user: { login: 'alice', type: 'User' },
+              labels: [{ name: 'dark-factory' }, { name: 'blocked' }],
+              created_at: '2026-12-22T10:00:00Z',
+              updated_at: T1,
+            },
+          ])
+        }
+        if (step === 2) {
+          return jsonResponse([
+            {
+              id: 10060,
+              number: 60,
+              state: 'open',
+              body: 'Still blocked after comment or edit',
+              user: { login: 'alice', type: 'User' },
+              labels: [{ name: 'dark-factory' }, { name: 'blocked' }],
+              created_at: '2026-12-22T10:00:00Z',
+              updated_at: T2,
+            },
+          ])
+        }
+        if (step === 3) {
+          return jsonResponse([
+            {
+              id: 10060,
+              number: 60,
+              state: 'open',
+              body: 'Unblocked',
+              user: { login: 'alice', type: 'User' },
+              labels: [{ name: 'dark-factory' }],
+              created_at: '2026-12-22T10:00:00Z',
+              updated_at: T3,
+            },
+          ])
+        }
+        return jsonResponse([
+          {
+            id: 10060,
+            number: 60,
+            state: 'open',
+            body: 'Blocked again',
+            user: { login: 'alice', type: 'User' },
+            labels: [{ name: 'dark-factory' }, { name: 'blocked' }],
+            created_at: '2026-12-22T10:00:00Z',
+            updated_at: T4,
+          },
+        ])
+      })
+
+      const source = createGitHubSource({ fetchImpl: fetchMock })
+
+      // Poll 1: dark-factory + blocked -> emits run-blocked
+      step = 1
+      const poll1 = await source.poll('acme/widget')
+      expect(poll1.notifications).toEqual([
+        {
+          kind: 'run-blocked',
+          repo: 'acme/widget',
+          issue: 60,
+          commentId: null,
+          summary: 'Issue is marked blocked.',
+          timestamp: T1,
+        },
+      ])
+
+      // Poll 2: updated_at advances while still blocked -> does NOT re-emit run-blocked
+      step = 2
+      const poll2 = await source.poll('acme/widget')
+      expect(poll2.notifications).toBeUndefined()
+
+      // Poll 3: blocked label removed -> clears tracked state, no run-blocked notification
+      step = 3
+      const poll3 = await source.poll('acme/widget')
+      expect(poll3.notifications).toBeUndefined()
+
+      // Poll 4: blocked label re-added -> emits a fresh run-blocked notification
+      step = 4
+      const poll4 = await source.poll('acme/widget')
+      expect(poll4.notifications).toEqual([
+        {
+          kind: 'run-blocked',
+          repo: 'acme/widget',
+          issue: 60,
+          commentId: null,
+          summary: 'Issue is marked blocked.',
+          timestamp: T4,
+        },
+      ])
+    })
   })
 })

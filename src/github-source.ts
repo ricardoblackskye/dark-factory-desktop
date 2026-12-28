@@ -166,6 +166,7 @@ interface RepoState {
   issues: EndpointCursor
   comments: EndpointCursor
   knownParkedIssues: Set<number>
+  knownBlockedIssues: Set<number>
 }
 
 interface GitHubIssueItem {
@@ -452,6 +453,7 @@ export function createGitHubSource(options: GitHubSourceOptions = {}): IssueSour
         issues: { since: defaultSince, seenAtSince: new Set<string>() },
         comments: { since: defaultSince, seenAtSince: new Set<string>() },
         knownParkedIssues: new Set<number>(),
+        knownBlockedIssues: new Set<number>(),
       }
       repoStates.set(key, state)
     }
@@ -477,6 +479,7 @@ export function createGitHubSource(options: GitHubSourceOptions = {}): IssueSour
         seenAtSince: new Set<string>(repoState.comments.seenAtSince),
       }
       const nextParkedIssues = new Set<number>(repoState.knownParkedIssues)
+      const nextBlockedIssues = new Set<number>(repoState.knownBlockedIssues)
       const events: SourceEvent[] = []
       const notifications: SourceNotification[] = []
 
@@ -552,19 +555,21 @@ export function createGitHubSource(options: GitHubSourceOptions = {}): IssueSour
             updatedAt === nextIssuesCursor.since &&
             nextIssuesCursor.seenAtSince.has(boundaryKey)
 
-          if (
-            labelNames.has(TRIGGER_LABEL) &&
-            hasBlockedLabel(labelNames) &&
-            !isBoundaryDuplicate
-          ) {
-            notifications.push({
-              kind: 'run-blocked',
-              repo: normalizedRepo,
-              issue: item.number,
-              commentId: null,
-              summary: 'Issue is marked blocked.',
-              timestamp: updatedAt ?? now().toISOString(),
-            })
+          const isBlocked = labelNames.has(TRIGGER_LABEL) && hasBlockedLabel(labelNames)
+          if (isBlocked) {
+            if (!nextBlockedIssues.has(item.number) && !isBoundaryDuplicate) {
+              notifications.push({
+                kind: 'run-blocked',
+                repo: normalizedRepo,
+                issue: item.number,
+                commentId: null,
+                summary: 'Issue is marked blocked.',
+                timestamp: updatedAt ?? now().toISOString(),
+              })
+            }
+            nextBlockedIssues.add(item.number)
+          } else {
+            nextBlockedIssues.delete(item.number)
           }
 
           const author = extractHumanLogin(item.user)
@@ -711,10 +716,11 @@ export function createGitHubSource(options: GitHubSourceOptions = {}): IssueSour
         }
       }
 
-      // Atomic commit of cursors and parked-issue set
+      // Atomic commit of cursors and tracked issue sets
       repoState.issues = nextIssuesCursor
       repoState.comments = nextCommentsCursor
       repoState.knownParkedIssues = nextParkedIssues
+      repoState.knownBlockedIssues = nextBlockedIssues
 
       return notifications.length > 0 ? { events, notifications } : { events }
     },

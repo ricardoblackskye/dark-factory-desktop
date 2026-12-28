@@ -227,7 +227,7 @@ The tray menu includes a **Start at login** checkbox backed by Electron's
 .github/workflows/    CI, MegaLinter, PR reviewer
 .husky/pre-commit     lint + typecheck on every commit
 .hermes/plans/        one plan per issue (YYYY-MM-DD_HHMM-<slug>.md)
-assets/               tray icon
+assets/               tray icon and Control Panel UI
 docs/                 architecture, testing, ADRs
 scripts/              Electron smoke & UI tests and PR reviewer
 src/                  application code

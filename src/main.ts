@@ -64,6 +64,8 @@ let watcherStatus: WatcherStatusSummary = {
   rateLimit: { limited: false, retryAfterMs: null, resetAt: null },
 }
 
+const activeNotifications = new Set<Notification>()
+
 function showNativeNotification(notification: FactoryNotification, onClick: () => void): void {
   if (!Notification.isSupported()) {
     return
@@ -72,7 +74,15 @@ function showNativeNotification(notification: FactoryNotification, onClick: () =
     title: notification.title,
     body: notification.body,
   })
-  nativeNotification.on('click', onClick)
+  activeNotifications.add(nativeNotification)
+  const release = (): void => {
+    activeNotifications.delete(nativeNotification)
+  }
+  nativeNotification.once('close', release)
+  nativeNotification.once('click', () => {
+    release()
+    onClick()
+  })
   nativeNotification.show()
 }
 
@@ -179,13 +189,20 @@ function toggleWatcherPause(): void {
 }
 
 async function handleOpenLogs(): Promise<{ ok: boolean; path: string; error?: string }> {
-  mkdirSync(logsDir, { recursive: true })
   if (uiTest) {
     console.log('UI_TEST_OPEN_LOGS')
     return { ok: true, path: logsDir }
   }
-  const err = await shell.openPath(logsDir)
-  return { ok: err === '', path: logsDir, ...(err ? { error: err } : {}) }
+  try {
+    mkdirSync(logsDir, { recursive: true })
+    const err = await shell.openPath(logsDir)
+    return { ok: err === '', path: logsDir, ...(err ? { error: err } : {}) }
+  } catch (error: unknown) {
+    const message = error instanceof Error ? error.message : String(error)
+    const safeMessage = redactSecrets(message)
+    appLogger?.error(`Failed to open logs directory: ${safeMessage}`)
+    return { ok: false, path: logsDir, error: safeMessage }
+  }
 }
 
 async function handleOpenConfig(): Promise<{ ok: boolean; path: string; error?: string }> {
@@ -193,14 +210,21 @@ async function handleOpenConfig(): Promise<{ ok: boolean; path: string; error?: 
     console.log('UI_TEST_OPEN_CONFIG')
     return { ok: true, path: configPath }
   }
-  if (existsSync(configPath)) {
-    const err = await shell.openPath(configPath)
-    return { ok: err === '', path: configPath, ...(err ? { error: err } : {}) }
+  try {
+    if (existsSync(configPath)) {
+      const err = await shell.openPath(configPath)
+      return { ok: err === '', path: configPath, ...(err ? { error: err } : {}) }
+    }
+    const configDir = path.dirname(configPath)
+    mkdirSync(configDir, { recursive: true })
+    const err = await shell.openPath(configDir)
+    return { ok: err === '', path: configDir, ...(err ? { error: err } : {}) }
+  } catch (error: unknown) {
+    const message = error instanceof Error ? error.message : String(error)
+    const safeMessage = redactSecrets(message)
+    appLogger?.error(`Failed to open config path: ${safeMessage}`)
+    return { ok: false, path: configPath, error: safeMessage }
   }
-  const configDir = path.dirname(configPath)
-  mkdirSync(configDir, { recursive: true })
-  const err = await shell.openPath(configDir)
-  return { ok: err === '', path: configDir, ...(err ? { error: err } : {}) }
 }
 
 function toMenuItem(descriptor: TrayMenuItemDescriptor): MenuItemConstructorOptions {
@@ -317,7 +341,7 @@ function openSettingsWindow(options?: { focusRunNow?: boolean }): BrowserWindow 
 
   const win = new BrowserWindow({
     width: 560,
-    height: 680,
+    height: 760,
     minWidth: 460,
     minHeight: 540,
     resizable: true,
@@ -330,6 +354,10 @@ function openSettingsWindow(options?: { focusRunNow?: boolean }): BrowserWindow 
     },
   })
   settingsWindow = win
+  win.webContents.setWindowOpenHandler(() => ({ action: 'deny' }))
+  win.webContents.on('will-navigate', (event) => {
+    event.preventDefault()
+  })
 
   if (options?.focusRunNow) {
     win.webContents.once('did-finish-load', () => {
@@ -353,7 +381,8 @@ function assertControlPanelSender(event: IpcMainInvokeEvent): void {
   if (
     !settingsWindow ||
     settingsWindow.isDestroyed() ||
-    event.sender !== settingsWindow.webContents
+    event.sender !== settingsWindow.webContents ||
+    event.senderFrame !== settingsWindow.webContents.mainFrame
   ) {
     throw new Error('Unauthorized IPC sender.')
   }
@@ -535,7 +564,7 @@ async function runUiTestMode(logger: SafeLogger): Promise<void> {
 
     notificationDispatcher = createNotificationDispatcher({
       showNotification: () => {},
-      openExternal: (url) => shell.openExternal(url),
+      openExternal: () => {},
       logger,
     })
 
