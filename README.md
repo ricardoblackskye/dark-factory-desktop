@@ -17,8 +17,9 @@ alternative — no manual CLI re-run and no inbound tunnel.
 
 **In progress** — the repository baseline (#2), the Electron app shell & tray skeleton (#3), the
 configuration model & OS keychain credentials (#4), the Factory runner contract (#5), the GitHub
-source adapter (#6), the local state store (#7), the watcher core (#8), and the Tray UI,
-notifications & manual controls (#9) are in place. Remaining components are tracked in epic
+source adapter (#6), the local state store (#7), the watcher core (#8), the Tray UI, notifications
+& manual controls (#9), and the test suite, fake GitHub HTTP server, contract & E2E tests, and CI
+coverage gate (#10) are in place. Remaining components are tracked in epic
 [#1](https://github.com/ricardoblackskye/dark-factory-desktop/issues/1).
 
 ## Requirements

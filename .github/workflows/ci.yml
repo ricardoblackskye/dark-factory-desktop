@@ -55,12 +55,8 @@ jobs:
       - name: Check formatting
         run: npm run format:check
 
-      - name: Run tests
-        run: npm test
-
-      - name: Run tests with coverage
+      - name: Run tests with coverage gate
         run: npm run test:coverage
-        if: github.event_name == 'pull_request'
 
       - name: Spell check
         run: npm run cspell
