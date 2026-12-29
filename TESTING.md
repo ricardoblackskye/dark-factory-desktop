@@ -35,6 +35,60 @@ live network calls to GitHub or requires a local `agent-eve` checkout.
   `createNotificationDispatcher` against `createFakeGitHubServer` for label → `start`, comment →
   `resume`, restart idempotency, `429`/`500` recovery, and manual `runNowForIssue`.
 
+## Testing against the fake GitHub server
+
+Use `createFakeGitHubServer` together with `loadGitHubFixture` (and optionally
+`createFakeFactorySpawn`) to test polling, rate-limit backoff, and Factory dispatch over real local
+HTTP without touching GitHub or `agent-eve`:
+
+```ts
+import { afterEach, describe, expect, it } from 'vitest'
+import { createGitHubSource } from '../src/github-source.js'
+import { createFakeFactorySpawn } from './helpers/fake-factory-spawn.js'
+import {
+  createFakeGitHubServer,
+  loadGitHubFixture,
+  type FakeGitHubServer,
+} from './helpers/fake-github-server.js'
+
+describe('my watcher or source test', () => {
+  let server: FakeGitHubServer
+
+  afterEach(async () => {
+    await server?.close()
+  })
+
+  it('polls fixtures, handles 429 backoff, and captures factory spawns', async () => {
+    server = await createFakeGitHubServer()
+    const labelledIssues = loadGitHubFixture<unknown[]>('issues-labelled.json')
+    server.setIssues('acme/widget', labelledIssues, '"etag-v1"')
+
+    const source = createGitHubSource({
+      apiBaseUrl: server.url,
+      token: 'test-token',
+    })
+
+    // Inject a one-shot 429 rate-limit response before serving the fixture.
+    server.queueError('/repos/acme/widget/issues', {
+      status: 429,
+      headers: { 'Retry-After': '10' },
+      body: { message: 'API rate limit exceeded' },
+    })
+
+    const limited = await source.poll('acme/widget')
+    expect(limited.rateLimited).toBe(true)
+
+    const result = await source.poll('acme/widget')
+    expect(result.events).toHaveLength(1)
+
+    // Pair with createFakeFactorySpawn() for contract or end-to-end tests:
+    const fakeSpawn = createFakeFactorySpawn({ exitCode: 0, stdout: ['done\n'] })
+    // Pass `spawnImpl: fakeSpawn.spawn` into createFactoryRunner(...) and assert on `fakeSpawn.calls`.
+    expect(fakeSpawn.calls).toEqual([])
+  })
+})
+```
+
 ## Coverage gate & CI
 
 - **Coverage thresholds (`vitest.config.ts`):** `85%` statements, `80%` branches, `85%` functions,
