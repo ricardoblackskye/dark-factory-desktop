@@ -83,7 +83,7 @@ describe('my watcher or source test', () => {
 
     // Pair with createFakeFactorySpawn() for contract or end-to-end tests:
     const fakeSpawn = createFakeFactorySpawn({ exitCode: 0, stdout: ['done\n'] })
-    // Pass `spawn: fakeSpawn.spawn` into createFactoryRunner(...) and assert on `fakeSpawn.calls`.
+    // Pass `spawnImpl: fakeSpawn.spawn` into createFactoryRunner(...) and assert on `fakeSpawn.calls`.
     expect(fakeSpawn.calls).toEqual([])
   })
 })

@@ -94,8 +94,9 @@ The system tray tooltip, tray menu, and Control Panel badge report the watcher's
    exists and is valid JSON.
 2. Verify all five required fields (`watchedRepos`, `agentEvePath`, `allowedUsers`,
    `pollIntervalSeconds` between `5` and `3600`, `factoryCommand`) match the schema.
-3. Ensure no forbidden secret keys (`token`, `githubToken`, `pat`, `secret`, `apiKey`, `password`,
-   `credentials`) appear in the config file — `loadConfig` intentionally rejects them.
+3. Ensure no forbidden secret keys (`githubToken`, `github_token`, `token`, `pat`, `secret`,
+   `apiKey`, `api_key`, `password`, `credentials`) appear in the config file — `loadConfig`
+   intentionally rejects them.
 4. Confirm the OS keychain token is present and valid:
 
    ```sh

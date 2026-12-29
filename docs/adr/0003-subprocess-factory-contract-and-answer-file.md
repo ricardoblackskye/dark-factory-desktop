@@ -39,8 +39,9 @@ explicit, validated CLI flag contract (`--repo`, `--issue`, optional `--resume`,
   `redactSecrets` to `logs/<owner>/<repo>/<issue>-<timestamp>.log` (`0600` on POSIX) with start and
   end metadata headers and the recorded exit code/signal.
 - **Windows Electron command resolution (`#8`):** `resolveSpawnCommand` resolves `npm` / `npm.cmd`
-  on Windows without a shell by locating `node.exe` on `PATH` and invoking `npm-cli.js` (or falling
-  back to `process.execPath` with `ELECTRON_RUN_AS_NODE=1` inside Electron).
+  on Windows without a shell by locating `node.exe` on `PATH` (preferring a valid `npm_execpath` or
+  sibling `npm-cli.js`), falling back to `process.execPath` with `ELECTRON_RUN_AS_NODE=1` when
+  `npm_execpath` is set.
 
 ## Alternatives considered
 
@@ -65,3 +66,5 @@ explicit, validated CLI flag contract (`--repo`, `--issue`, optional `--resume`,
     flag added on either side must be coordinated as a contract change.
   - Temporary file cleanup on Windows requires retry handling (`maxRetries: 5`) to tolerate brief
     antivirus or child-process handle release delays.
+
+<!-- cspell:words execpath -->

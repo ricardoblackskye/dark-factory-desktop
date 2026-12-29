@@ -105,9 +105,9 @@ configured` / `ConfigError`, corrupt `StateStoreError`, `403`/`429` rate limits 
 
 ## Risks
 
-- **`lychee` link failures on synthetic URLs:** Avoid placing non-existent `https://...` example
-  URLs in Markdown docs (use placeholders inside prose or verified/ignored URLs) so MegaLinter
-  `SPELL_LYCHEE` passes with zero errors.
+- **`lychee` link failures on synthetic URLs:** Avoid placing synthetic external URLs in Markdown
+  docs (use placeholders inside prose or verified/ignored URLs) so MegaLinter `SPELL_LYCHEE` passes
+  with zero errors.
 - **`cspell` & `.env.example` doc-drift:** Run `npm run cspell` and `npm test` (including
   `tests/config.test.ts` AC5) after all edits so spelling and `.env.example` documentation stay
   100% green.

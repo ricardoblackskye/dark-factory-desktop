@@ -35,9 +35,9 @@ Specifically:
 - **Token verification before save:** `npm run setup` (`src/setup.ts`, `src/github-auth.ts`)
   verifies the token against `GET /user` before writing it to the OS keychain, and `npm run setup --
 --verify` re-validates the stored token without ever printing it.
-- **Redacted logging everywhere:** `SafeLogger` and `redactSecrets` (`src/logger.ts`) scrub token
-  patterns, authorization headers, and registered secret values from all log lines and keychain
-  error messages.
+- **Redacted logging everywhere:** `SafeLogger` and `redactSecrets` (`src/logger.ts`) scrub
+  explicitly registered secret values and GitHub token patterns (`ghp_`, `gho_`, `ghu_`, `ghs_`,
+  `ghr_`, `github_pat_`) from all log lines and keychain error messages.
 
 ## Alternatives considered
 
