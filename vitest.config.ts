@@ -14,6 +14,12 @@ export default defineConfig({
       // setup logic is unit-tested in `src/setup.ts`).
       include: ['src/**/*.ts'],
       exclude: ['src/cli.ts', 'src/main.ts', 'src/setup-cli.ts', '**/*.test.ts'],
+      thresholds: {
+        statements: 85,
+        branches: 80,
+        functions: 85,
+        lines: 85,
+      },
       reportOnFailure: true,
     },
   },

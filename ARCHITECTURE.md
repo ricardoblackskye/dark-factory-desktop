@@ -4,8 +4,8 @@
 (`agent-eve`) with the remote issue boards. This document is **the plan the repository is built
 to**; the baseline (`#2`), the Electron app shell & tray skeleton (`#3`), the configuration model &
 OS keychain credentials (`#4`), the Factory runner contract (`#5`), the GitHub source adapter (`#6`),
-the local state store (`#7`), the watcher core (`#8`), and the Tray UI, notifications & manual
-controls (`#9`) are implemented.
+the local state store (`#7`), the watcher core (`#8`), the Tray UI, notifications & manual
+controls (`#9`), and the test suite (`#10`) are implemented.
 
 ## The boundary
 
@@ -29,7 +29,7 @@ The app decides nothing. It notices what a human did and asks the Factory to act
 | Local state store — idempotency on comment id    | #7    | implemented                                                  |
 | Watcher core — polling scheduler, backoff        | #8    | implemented                                                  |
 | Tray UI + notifications                          | #9    | implemented                                                  |
-| Test suite — fixtures, fake GitHub, end-to-end   | #10   | planned                                                      |
+| Test suite — fixtures, fake GitHub, end-to-end   | #10   | implemented                                                  |
 
 ## Event flow
 
@@ -87,6 +87,16 @@ agent-eve (classifies approval / revision, runs the step, writes the ledger)
   Policy
 - `scripts/smoke-electron.mjs` — Electron smoke test harness (`npm run smoke`)
 - `scripts/ui-test-electron.mjs` — Electron Control Panel UI & IPC test harness (`npm run test:ui`)
+- `tests/helpers/fake-github-server.ts` — local `127.0.0.1:0` fake GitHub HTTP server with `ETag` /
+  `304`, `since` filtering, rate-limit headers, and `429` / `500` error injection
+- `tests/helpers/fake-factory-spawn.ts` — reusable injected in-memory `spawn` harness capturing
+  invoked args and live `--answer-file` contents
+- `tests/fake-github-server.test.ts` — HTTP contract tests against the fake GitHub server and
+  `tests/fixtures/github/` fixtures
+- `tests/factory-contract.test.ts` — Factory runner contract tests (`start`, `resume`,
+  `--answer-file`, exit codes, signal termination, cleanup)
+- `tests/e2e.test.ts` — end-to-end integration tests wiring fake GitHub, source adapter, watcher,
+  state store, Factory runner, and notifications
 
 ### Start at login
 
@@ -194,3 +204,20 @@ the OS app-data directory (overridable via `statePath` or `DFD_STATE_PATH`):
   Electron in offline `--ui-test` mode with deterministic fixtures, asserts the rendered Control
   Panel DOM, exercises pause/resume and Run Now through the real IPC bridge, and supports
   `--screenshot=<path>` via `webContents.capturePage()`.
+
+### Test suite
+
+- **Fake GitHub HTTP server (`tests/helpers/fake-github-server.ts`):** zero-dependency `node:http`
+  server on `127.0.0.1:0` serving `tests/fixtures/github/` JSON fixtures (label, parked, human/bot
+  comments, `403`, `429`, `500`) with `ETag`/`304`, `since`, and rate-limit headers, verified in
+  `tests/fake-github-server.test.ts`.
+- **Injected `spawn` harness (`tests/helpers/fake-factory-spawn.ts`):** in-memory `spawn` double
+  that records exact `command`/`args`/`cwd`/`env` and reads live `--answer-file` contents before
+  closing, verified in `tests/factory-contract.test.ts`.
+- **End-to-end suite (`tests/e2e.test.ts`):** runs real watcher ticks against the fake GitHub
+  server, local state store, Factory runner, and notification dispatcher for label → `start`,
+  comment → `resume`, restart idempotency, `429`/`500` recovery, and manual `runNowForIssue`.
+- **Mirror guard & CI coverage gate:** `tests/index.test.ts` enforces a 1:1 `src/<module>.ts` ↔
+  `tests/<module>.test.ts` mirror, and `vitest.config.ts` enforces `85%`
+  statements/functions/lines and `80%` branches unconditionally via `npm run test:coverage` in
+  `.github/workflows/ci.yml`.
