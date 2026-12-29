@@ -18,8 +18,9 @@ alternative — no manual CLI re-run and no inbound tunnel.
 **In progress** — the repository baseline (#2), the Electron app shell & tray skeleton (#3), the
 configuration model & OS keychain credentials (#4), the Factory runner contract (#5), the GitHub
 source adapter (#6), the local state store (#7), the watcher core (#8), the Tray UI, notifications
-& manual controls (#9), and the test suite, fake GitHub HTTP server, contract & E2E tests, and CI
-coverage gate (#10) are in place. Remaining components are tracked in epic
+& manual controls (#9), the test suite, fake GitHub HTTP server, contract & E2E tests, and CI
+coverage gate (#10), and the documentation, ADRs, and operator runbook (#11) are in place.
+Remaining components are tracked in epic
 [#1](https://github.com/ricardoblackskye/dark-factory-desktop/issues/1).
 
 ## Requirements
@@ -29,13 +30,29 @@ coverage gate (#10) are in place. Remaining components are tracked in epic
 
 ## Quick start
 
+Create `dark-factory-desktop.config.json` per
+[Configuration & credentials](#configuration--credentials), then install, configure your GitHub
+token, build, and launch in one command:
+
 ```sh
-npm install
-npm run setup    # verify and store your GitHub token in the OS keychain
-npm run build    # compile src/ to dist/
-npm start        # launch the Electron tray app
+npm install && npm run setup && npm run build && npm start
+```
+
+On Windows PowerShell 5.1:
+
+<!-- cspell:ignore LASTEXITCODE -->
+
+```powershell
+npm install; if ($LASTEXITCODE -eq 0) { npm run setup }; if ($LASTEXITCODE -eq 0) { npm run build }; if ($LASTEXITCODE -eq 0) { npm start }
+```
+
+![Dark Factory Desktop Control Panel](docs/screenshots/control-panel.png)
+
+Useful developer commands:
+
+```sh
 npm run dev      # print the CLI identity check
-npm test         # unit tests
+npm test         # unit, contract, and end-to-end tests
 npm run smoke    # build and run the Electron headless smoke test
 ```
 
@@ -49,8 +66,8 @@ npm run smoke    # build and run the Electron headless smoke test
 | `npm start`             | launch the compiled Electron tray app (`electron .`)                                               |
 | `npm run smoke`         | build and run the Electron headless smoke test                                                     |
 | `npm run test:ui`       | build and run the Electron Control Panel UI & IPC test                                             |
-| `npm test`              | run the Vitest suite                                                                               |
-| `npm run test:coverage` | run the suite with coverage                                                                        |
+| `npm test`              | run the Vitest unit, contract, and end-to-end suite                                                |
+| `npm run test:coverage` | run the Vitest suite with v8 coverage and enforced thresholds                                      |
 | `npm run lint`          | ESLint                                                                                             |
 | `npm run typecheck`     | `tsc --noEmit`                                                                                     |
 | `npm run format`        | Prettier write                                                                                     |
@@ -197,8 +214,6 @@ from the system tray and Control Panel window:
   notification validates the GitHub issue URL (`https://`-only) and opens the issue in your default
   browser.
 
-![Dark Factory Desktop Control Panel](docs/screenshots/control-panel.png)
-
 ## Environment variables
 
 See [`.env.example`](.env.example).
@@ -229,16 +244,17 @@ The tray menu includes a **Start at login** checkbox backed by Electron's
 .husky/pre-commit     lint + typecheck on every commit
 .hermes/plans/        one plan per issue (YYYY-MM-DD_HHMM-<slug>.md)
 assets/               tray icon and Control Panel UI
-docs/                 architecture, testing, ADRs
+docs/                 architecture decisions (ADRs), runbook, and screenshots
 scripts/              Electron smoke & UI tests and PR reviewer
 src/                  application code
-tests/                Vitest unit tests
+tests/                Vitest unit, contract, and end-to-end tests (plus fixtures and fake servers)
 ```
 
 ## Documentation
 
 - [ARCHITECTURE.md](ARCHITECTURE.md) — the boundary with `agent-eve`, the components, the event flow
 - [TESTING.md](TESTING.md) — how to run the tests
+- [docs/runbook.md](docs/runbook.md) — operator setup, OS paths, and troubleshooting playbooks
 - [docs/adr/README.md](docs/adr/README.md) — the decision records and the template
 - [releasenotes.md](releasenotes.md) — release notes
 

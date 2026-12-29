@@ -3,7 +3,7 @@
 - **Issue:** ricardoblackskye/dark-factory-desktop#11 (parent epic #1)
 - **Branch:** `feat/11-documentation-adrs-runbook`
 - **Date:** 2026-12-29
-- **Status:** plan — awaiting review
+- **Status:** implemented
 
 ## Goal
 

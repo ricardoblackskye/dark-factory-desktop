@@ -5,7 +5,8 @@
 to**; the baseline (`#2`), the Electron app shell & tray skeleton (`#3`), the configuration model &
 OS keychain credentials (`#4`), the Factory runner contract (`#5`), the GitHub source adapter (`#6`),
 the local state store (`#7`), the watcher core (`#8`), the Tray UI, notifications & manual
-controls (`#9`), and the test suite (`#10`) are implemented.
+controls (`#9`), the test suite (`#10`), and the documentation, ADRs, and operator runbook (`#11`)
+are implemented.
 
 ## The boundary
 
@@ -20,33 +21,41 @@ The app decides nothing. It notices what a human did and asks the Factory to act
 
 ## Components
 
-| Component                                        | Issue | State                                                        |
-| :----------------------------------------------- | :---- | :----------------------------------------------------------- |
-| App shell (tray/daemon, single instance)         | #3    | implemented ([ADR 0001](docs/adr/0001-electron-tray-app.md)) |
-| Configuration + OS-keychain token                | #4    | implemented                                                  |
-| Factory contract — invoke the `agent-eve` runner | #5    | implemented                                                  |
-| GitHub source adapter                            | #6    | implemented                                                  |
-| Local state store — idempotency on comment id    | #7    | implemented                                                  |
-| Watcher core — polling scheduler, backoff        | #8    | implemented                                                  |
-| Tray UI + notifications                          | #9    | implemented                                                  |
-| Test suite — fixtures, fake GitHub, end-to-end   | #10   | implemented                                                  |
+| Component                                        | Issue | State                                                                                        |
+| :----------------------------------------------- | :---- | :------------------------------------------------------------------------------------------- |
+| App shell (tray/daemon, single instance)         | #3    | implemented ([ADR 0001](docs/adr/0001-electron-tray-app.md))                                 |
+| Configuration + OS-keychain token                | #4    | implemented ([ADR 0002](docs/adr/0002-os-keychain-credentials-and-config-boundary.md))       |
+| Factory contract — invoke the `agent-eve` runner | #5    | implemented ([ADR 0003](docs/adr/0003-subprocess-factory-contract-and-answer-file.md))       |
+| GitHub source adapter                            | #6    | implemented                                                                                  |
+| Local state store — idempotency on comment id    | #7    | implemented ([ADR 0004](docs/adr/0004-local-state-store-and-idempotency.md))                 |
+| Watcher core — polling scheduler, backoff        | #8    | implemented                                                                                  |
+| Tray UI + notifications                          | #9    | implemented                                                                                  |
+| Test suite — fixtures, fake GitHub, end-to-end   | #10   | implemented ([ADR 0005](docs/adr/0005-local-http-fake-github-and-injected-spawn-testing.md)) |
+| Documentation, ADRs, and operator runbook        | #11   | implemented ([runbook](docs/runbook.md), [ADRs](docs/adr/README.md))                         |
+| Packaging & installer                            | #12   | planned                                                                                      |
 
 ## Event flow
 
 ```text
 GitHub issue board
-  │  (issue labelled `dark-factory`, comment on `needs-answer`, …)
+  │  (issue labelled `dark-factory`, human comment on `needs-answer`, …)
   ▼
-source adapter (poll) ──► event { repo, issue, commentId, author, body, timestamp }
-  │
+source adapter (poll, ETag / `since`, bot & Eve filter)
+  │  event { repo, issue, commentId, author, body, timestamp }
   ▼
-watcher core ──► dedupe on comment id (local state store)
-  │
+watcher core + local state store (`dark-factory-desktop.state.json`)
+  │  dedupe on comment id / start timestamp, busy-guard per repo#issue
   ▼
-Factory contract ──► npm run df:local-run -- --repo … --issue … [--resume --answer-file <file>]
-  │
+Factory contract (`shell: false`, per-reply 0600 `--answer-file`)
+  │  df:local-run -- --repo … --issue … [--resume --answer-file <file>]
   ▼
-agent-eve (classifies approval / revision, runs the step, writes the ledger)
+agent-eve (classifies approval / revision, writes ledger, executes step)
+  │  exit code + stdout/stderr
+  ▼
+redacted run logs + native OS notifications (`plan-ready` / `run-blocked` / `question` / `done`)
+  │  user clicks notification (`https://`-only check)
+  ▼
+default browser opens the GitHub issue
 ```
 
 ## What is currently implemented
@@ -164,6 +173,22 @@ the OS app-data directory (overridable via `statePath` or `DFD_STATE_PATH`):
   `agent-eve`'s ledger as the authoritative backstop.
 - **Startup path logging:** the resolved state store path is logged on store creation and at main
   process startup.
+
+On-disk v1 schema (`dark-factory-desktop.state.json`):
+
+```json
+{
+  "version": 1,
+  "issues": {
+    "owner/repo#42": {
+      "lastHandledCommentId": "1002",
+      "handledCommentIds": ["1001", "1002"],
+      "lastHandledStartTimestamp": "2026-04-01T12:00:00.000Z",
+      "updatedAt": "2026-04-01T12:05:00.000Z"
+    }
+  }
+}
+```
 
 ### Watcher core
 
